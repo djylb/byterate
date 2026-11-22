@@ -223,11 +223,12 @@ download := hooks{Wait: tunnel.Reads().Ready, Done: tunnel.Reads().Charge}
 **Datagrams.** UDP, IP and Unix datagram sockets are never split: each
 message is charged and sent whole. `WithDatagram` does the same for other
 connections that carry one message per `Read` and `Write`. `NewPacketConn`
-charges each `ReadFrom` and `WriteTo` of a `net.PacketConn` whole. With
-`WithDrop`, it drops the datagrams that would wait instead, as a UDP relay
-does: such a datagram is not charged, `WriteTo` reports it sent and
-`ReadFrom` reads on to the next one; a refusal such as `ErrBudgetExhausted`
-is still returned:
+charges each `ReadFrom` and `WriteTo` of a `net.PacketConn` whole.
+`WithDrop` drops datagrams that would wait for the limit, including on a
+connected socket wrapped with `NewConn`. A dropped datagram is neither
+charged nor counted in the Meter. `Write` and `WriteTo` report it as sent,
+and `Read` and `ReadFrom` read on to the next datagram. A refusal such as
+`ErrBudgetExhausted` still returns an error.
 
 ```go
 pc := byterate.NewPacketConn(udp, byterate.WithLimiter(limit), byterate.WithDrop())

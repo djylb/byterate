@@ -103,6 +103,37 @@ func (c notifyNetConn) Read(p []byte) (int, error)  { return c.notifyStream.Read
 func (c notifyNetConn) Write(p []byte) (int, error) { return c.notifyStream.Write(p) }
 func (c notifyNetConn) Close() error                { return c.notifyStream.Close() }
 
+func TestNotifyDatagramConnDrop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		inner := &notifyStream{}
+		r := NewRate(1000)
+		if err := r.Charge(2500); err != nil { // leave 500 ms of debt
+			t.Fatal(err)
+		}
+		c := NewConn(notifyNetConn{notifyStream: inner}, WithLimiter(r), WithDatagram(), WithDrop())
+		t.Cleanup(func() { _ = c.Close() })
+		nc := c.Notifying().(*NotifyConn)
+		buf := make([]byte, 1500)
+		inner.feed(buf)
+
+		called := make(chan struct{})
+		stop := nc.NotifyReadable(func() { close(called) })
+		defer stop()
+		synctest.Wait()
+		select {
+		case <-called:
+		default:
+			t.Error("NotifyReadable waited for the limiter despite a queued datagram")
+		}
+		if n, err := nc.TryRead(buf); n != 0 || !errors.Is(err, srcWouldBlockError{}) {
+			t.Errorf("TryRead() = %d, %v; want 0 and the source's would-block error", n, err)
+		}
+		if read, _ := c.Meter().Total(); read != 0 || metered(r) != 2500 {
+			t.Errorf("Meter counted %d, Rate charged %d; want 0 and 2500", read, metered(r))
+		}
+	})
+}
+
 // Only a wrapper of a source with TryRead and NotifyReadable has them.
 func TestNotifyingOnlyWhenSupported(t *testing.T) {
 	a, b := net.Pipe()

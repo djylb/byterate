@@ -1197,6 +1197,84 @@ func TestDatagramConnKeepsMessagesWhole(t *testing.T) {
 	})
 }
 
+type scriptedDatagramConn struct {
+	recordingConn
+	packets [][]byte
+}
+
+func (c *scriptedDatagramConn) Read(b []byte) (int, error) {
+	if len(c.packets) == 0 {
+		return 0, io.EOF
+	}
+	p := c.packets[0]
+	c.packets = c.packets[1:]
+	return copy(b, p), nil
+}
+
+func TestDatagramConnDrop(t *testing.T) {
+	first := bytes.Repeat([]byte{1}, 1000)
+	dropped := bytes.Repeat([]byte{2}, 1500)
+	last := bytes.Repeat([]byte{3}, 1000)
+	t.Run("Read", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			inner := &scriptedDatagramConn{packets: [][]byte{first, dropped, last}}
+			r := NewRate(1000) // burst of 2000 bytes
+			conn := NewConn(inner, WithLimiter(r), WithDatagram(), WithDrop())
+			t.Cleanup(func() { _ = conn.Close() })
+			start := time.Now()
+			buf := make([]byte, len(dropped))
+			for _, want := range [][]byte{first, last} {
+				if n, err := conn.Read(buf); err != nil || !bytes.Equal(buf[:n], want) {
+					t.Fatalf("Read() = %d bytes starting with %d, %v; want %d bytes starting with %d",
+						n, buf[0], err, len(want), want[0])
+				}
+			}
+			if n, err := conn.Read(buf); n != 0 || !errors.Is(err, io.EOF) {
+				t.Fatalf("Read() = %d, %v; want 0, EOF", n, err)
+			}
+			if delay := time.Since(start); delay != 0 {
+				t.Errorf("Read waited %v in the limiter", delay)
+			}
+			if read, _ := conn.Meter().Total(); read != 2000 || metered(r) != 2000 {
+				t.Errorf("Meter counted %d, Rate charged %d; want 2000 each", read, metered(r))
+			}
+		})
+	})
+	t.Run("Write", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			inner := &recordingConn{}
+			r, b := NewRate(1000), stopAfter(2500)
+			g := NewGroup(nil)
+			conn, err := g.Open(inner, WithLimiter(NewHierarchy(r, b)), WithDatagram(), WithDrop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			start := time.Now()
+			for _, p := range [][]byte{first, dropped, last} {
+				if n, err := conn.Write(p); n != len(p) || err != nil {
+					t.Fatalf("Write(%d bytes) = %d, %v; want %d, nil", len(p), n, err, len(p))
+				}
+			}
+			if delay := time.Since(start); delay != 0 {
+				t.Errorf("Write waited %v in the limiter", delay)
+			}
+			if !slices.Equal(inner.writes, []int{1000, 1000}) {
+				t.Errorf("underlying writes = %v; want [1000 1000]", inner.writes)
+			}
+			_, written := conn.Meter().Total()
+			_, traffic := g.Traffic().Total()
+			if written != 2000 || traffic != 2000 || metered(r) != 2000 || b.Used() != 2000 {
+				t.Errorf("Meter = %d, Group = %d, Rate = %d, Budget = %d; want 2000 each",
+					written, traffic, metered(r), b.Used())
+			}
+			if n, err := conn.Write(first); n != 0 || !errors.Is(err, ErrBudgetExhausted) {
+				t.Errorf("Write past the budget = %d, %v; want 0, ErrBudgetExhausted", n, err)
+			}
+		})
+	})
+}
+
 // A duplex datagram connection charges whole reads to one Limiter and
 // whole writes to the other.
 func TestDuplexDatagramConnSeparatesDirections(t *testing.T) {

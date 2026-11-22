@@ -60,12 +60,13 @@ func WithCounter(c *Counter) Option { return Option{counters: []*Counter{c}} }
 // sockets are recognized without it.
 func WithDatagram() Option { return Option{datagram: true} }
 
-// WithDrop makes a PacketConn drop the datagrams that its limit does not let
-// through at once, as TryWait decides, instead of waiting for them: such a
-// datagram is not charged, a WriteTo of it returns len(b) and nil, as a UDP
-// socket whose buffer is full does, and a ReadFrom discards it and reads the
-// next one. A limit that refuses a datagram, such as an exhausted Budget,
-// still ends the WriteTo or ReadFrom with its error.
+// WithDrop makes a datagram wrapper drop datagrams that would wait for its
+// limit, as TryWait decides. A dropped datagram is neither charged nor
+// counted in the Meter. Write and PacketConn.WriteTo report it as sent by
+// returning len(b) and nil. Read and PacketConn.ReadFrom discard it and read
+// the next datagram. A refusal such as ErrBudgetExhausted ends the operation
+// with that error. WithDrop applies to PacketConn and to wrappers of detected
+// datagram sockets or connections marked with WithDatagram.
 func WithDrop() Option { return Option{drop: true} }
 
 // WithWait makes a Group's Open wait for a connection slot, as
@@ -170,6 +171,7 @@ type rateConn struct {
 	seen     atomic.Uint64
 	settles  bool // cleanup is set, under mu
 	datagram bool // every Read and Write carries one whole message
+	drop     bool // drop datagrams that would wait for the limiter
 }
 
 // connReg is where a wrapper is registered: its Meter in Counters, and its
@@ -620,6 +622,22 @@ func (d *direction) allow(size int64, whole bool, rv *reservation) (int64, error
 	}
 }
 
+// checkReadLease makes sure d's leases cover at least one byte before a
+// datagram read or a readiness notification. A Budget whose step has a
+// Limit or Pause moves to d's limiter.
+func (d *direction) checkReadLease() error {
+	for {
+		d.recheck()
+		if d.state.Load()&dirLeased == 0 {
+			return nil
+		}
+		_, err := d.allow(1, false, nil)
+		if !errors.Is(err, errRecheck) {
+			return err
+		}
+	}
+}
+
 // errRecheck makes an I/O load its direction's state again.
 var errRecheck = errors.New("byterate: direction changed")
 
@@ -709,10 +727,14 @@ func (s *rateConn) Read(b []byte) (int, error) {
 	return s.readSlow(b, nil)
 }
 
-// readSlow is Read through d's leases and limiter, or, with u, TryRead: it
-// reads from u without waiting, neither for data nor for the limiter, and
-// returns ErrWouldBlock where Read would wait for the limiter.
+// readSlow is Read through d's leases and limiter. With u it uses TryRead
+// for the underlying I/O and returns ErrWouldBlock if the limiter would
+// make a read wait.
 func (s *rateConn) readSlow(b []byte, u readNotifier) (int, error) {
+	if s.drop {
+		n, _, err := s.readDropping(b, u, nil)
+		return n, err
+	}
 	d := &s.read
 	for {
 		d.recheck()
@@ -784,10 +806,13 @@ func (s *rateConn) Write(b []byte) (int, error) {
 			d.leases.unreserve(size)
 		}
 	}
+	if s.datagram {
+		return s.writeDatagram(b, nil, nil)
+	}
 	return s.writeSlow(b)
 }
 
-// writeSlow is Write through d's leases and limiter.
+// writeSlow is a stream Write through d's leases and limiter.
 func (s *rateConn) writeSlow(b []byte) (n int, err error) {
 	d := &s.write
 	locked := false
@@ -803,7 +828,7 @@ func (s *rateConn) writeSlow(b []byte) (n int, err error) {
 		size := int64(len(b) - n)
 		var reserved reservation
 		if st&dirLeased != 0 {
-			if size, err = d.allow(size, s.datagram, &reserved); errors.Is(err, errRecheck) {
+			if size, err = d.allow(size, false, &reserved); errors.Is(err, errRecheck) {
 				continue
 			} else if err != nil {
 				return n, err
@@ -811,7 +836,7 @@ func (s *rateConn) writeSlow(b []byte) (n int, err error) {
 		}
 		var r *receipt
 		if st&dirLimited != 0 {
-			if !locked && d.writing != nil {
+			if !locked {
 				if lerr := d.lockWrite(); lerr != nil {
 					d.sentReserved(reserved, 0)
 					return n, lerr
@@ -819,7 +844,7 @@ func (s *rateConn) writeSlow(b []byte) (n int, err error) {
 				locked = true
 			}
 			r = &rc
-			if size, err = d.grantWrite(size, s.datagram, r); err != nil {
+			if size, err = d.grantWrite(size, false, r); err != nil {
 				r.refund(size)
 				d.sentReserved(reserved, 0)
 				return n, err
@@ -1169,9 +1194,10 @@ type Conn struct {
 //
 // UDP, IP and Unix datagram sockets, and connections given WithDatagram,
 // are never split: each Write is charged and sent whole, and a Read may
-// take a whole datagram. With a Limiter other than a *Rate, the grant is
-// what its Ready allows; one that refuses bytes ends the Read or Write with
-// its error, a Read keeping the bytes it already read.
+// take a whole datagram. WithDrop makes these connections drop datagrams
+// that would wait for the limit. For reads that wait for a Limiter other
+// than a *Rate, the grant is what its Ready allows. If charging bytes after
+// a read fails, Read returns the bytes it read with the limiter's error.
 func NewConn(c net.Conn, opts ...Option) *Conn {
 	nc, _ := newConn(c, mergeOptions(opts), nil) // no error without a Group
 	return nc
@@ -1196,6 +1222,7 @@ func newConn(c net.Conn, o options, g *Group) (*Conn, error) {
 func (s *rateConn) init(r io.Reader, w io.Writer, c io.Closer, o options, g *Group) error {
 	s.r, s.w, s.c = r, w, c
 	s.datagram = o.datagram
+	s.drop = o.datagram && o.drop
 	m := newMeter()
 	s.meter = m
 	if !s.datagram {
@@ -1308,10 +1335,9 @@ func (c *Conn) RawConn() net.Conn {
 // PacketConn is the wrapper of a net.PacketConn made by NewPacketConn and
 // Group.OpenPacketConn.
 type PacketConn struct {
-	s    rateConn // reads and writes nothing itself: its directions and Close
-	pc   net.PacketConn
-	dl   deadlines
-	drop bool // WithDrop: drop datagrams that would wait
+	s  rateConn // holds the directions and Close
+	pc net.PacketConn
+	dl deadlines
 }
 
 // NewPacketConn wraps c so that the datagrams it reads and writes are
@@ -1329,7 +1355,7 @@ func NewPacketConn(c net.PacketConn, opts ...Option) *PacketConn {
 }
 
 func newPacketConn(c net.PacketConn, o options, g *Group) (*PacketConn, error) {
-	pc := &PacketConn{pc: c, drop: o.drop}
+	pc := &PacketConn{pc: c}
 	o.datagram = true
 	if err := pc.s.init(nil, nil, c, o, g); err != nil {
 		return nil, err
@@ -1370,54 +1396,65 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		d.count(int64(n))
 		return n, addr, err
 	}
-	for {
-		d.recheck()
-		st := d.state.Load()
-		if st&dirLeased != 0 {
-			if _, err := d.allow(1, false, nil); errors.Is(err, errRecheck) {
-				continue
-			} else if err != nil {
-				return 0, nil, err
-			}
-		}
-		if st&dirLimited == 0 {
-			n, addr, err := c.pc.ReadFrom(b)
-			d.count(int64(n))
-			return n, addr, err
-		}
-		if c.drop {
-			return c.readDropping(d, b)
-		}
+	if c.s.drop {
+		return c.s.readDropping(b, nil, c.pc)
+	}
+	if err := d.checkReadLease(); err != nil {
+		return 0, nil, err
+	}
+	limited := d.state.Load()&dirLimited != 0
+	if limited {
 		if _, err := d.awaitRead(int64(len(b)), true); err != nil {
 			return 0, nil, err
 		}
-		n, addr, err := c.pc.ReadFrom(b)
-		d.count(int64(n))
-		return n, addr, d.received(int64(n), err)
 	}
+	n, addr, err := c.pc.ReadFrom(b)
+	d.count(int64(n))
+	if limited {
+		err = d.received(int64(n), err)
+	}
+	return n, addr, err
 }
 
-// readDropping reads the next datagram that d's limiter admits at once,
-// dropping those it would make wait.
-func (c *PacketConn) readDropping(d *direction, b []byte) (int, net.Addr, error) {
+// readDropping reads the next datagram that the read limiter admits at once.
+// It reads from pc for PacketConn, from u for TryRead, or from s.r for Read.
+func (s *rateConn) readDropping(b []byte, u readNotifier, pc net.PacketConn) (int, net.Addr, error) {
+	d := &s.read
 	var rc receipt
 	for {
-		n, addr, err := c.pc.ReadFrom(b)
-		if n <= 0 {
-			return n, addr, err
+		if err := d.checkReadLease(); err != nil {
+			return 0, nil, err
 		}
-		aerr := d.admit(int64(n), &rc)
-		if aerr == nil {
-			d.count(int64(n))
-			return n, addr, err
+		limited := d.state.Load()&dirLimited != 0
+		if limited {
+			if g := d.cancel.current(); g.ended() {
+				return 0, nil, g.cause()
+			}
 		}
-		if !errors.Is(aerr, ErrWouldWait) {
-			return 0, addr, aerr
+		var n int
+		var addr net.Addr
+		var err error
+		switch {
+		case pc != nil:
+			n, addr, err = pc.ReadFrom(b)
+		case u != nil:
+			n, err = u.TryRead(b)
+		default:
+			n, err = s.r.Read(b)
 		}
-		if err != nil {
-			return 0, addr, err
+		if limited && n > 0 {
+			if aerr := d.admit(int64(n), &rc); aerr != nil {
+				if !errors.Is(aerr, ErrWouldWait) {
+					return 0, addr, aerr
+				}
+				if err != nil {
+					return 0, addr, err
+				}
+				continue // dropped, read the next datagram
+			}
 		}
-		// Dropped: read the next one, until c's deadline or Close.
+		d.count(int64(n))
+		return n, addr, err
 	}
 }
 
@@ -1433,6 +1470,13 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		d.count(int64(n))
 		return n, err
 	}
+	return c.s.writeDatagram(b, c.pc, addr)
+}
+
+// writeDatagram charges and sends one whole message, to pc for PacketConn
+// and to s.w for Write. WithDrop reports success for a dropped datagram.
+func (s *rateConn) writeDatagram(b []byte, pc net.PacketConn, addr net.Addr) (int, error) {
+	d := &s.write
 	size := int64(len(b))
 	for {
 		d.recheck()
@@ -1449,11 +1493,12 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		if st&dirLimited != 0 {
 			var rc receipt
 			r = &rc
-			if c.drop {
+			if s.drop {
 				if g := d.cancel.current(); g.ended() {
 					d.sentReserved(reserved, 0)
 					return 0, g.cause()
 				}
+				r.held = true
 				if err := d.admit(size, r); errors.Is(err, ErrWouldWait) {
 					d.sentReserved(reserved, 0)
 					return len(b), nil // dropped, as a full socket buffer drops it
@@ -1467,7 +1512,13 @@ func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 				return 0, err
 			}
 		}
-		m, err := c.pc.WriteTo(b, addr)
+		var m int
+		var err error
+		if pc != nil {
+			m, err = pc.WriteTo(b, addr)
+		} else {
+			m, err = s.w.Write(b)
+		}
 		m, err = r.sent(size, m, err)
 		d.sentReserved(reserved, int64(m))
 		return m, err

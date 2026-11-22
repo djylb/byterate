@@ -119,12 +119,12 @@ func (s *rateConn) notifyReadable(u readNotifier, f func()) (stop func() bool) {
 		}
 		return u.NotifyReadable(f)
 	}
-	if err := d.leaseNotify(); err != nil {
+	if err := d.checkReadLease(); err != nil {
 		f() // readable: TryRead returns the error
 		return func() bool { return false }
 	}
-	if d.load()&dirLimited == 0 {
-		return u.NotifyReadable(f) // the leases let a read through
+	if s.drop || d.load()&dirLimited == 0 {
+		return u.NotifyReadable(f)
 	}
 	_, gate, err := d.probe(1, false)
 	if !errors.Is(err, ErrWouldBlock) {
@@ -143,23 +143,6 @@ func (s *rateConn) notifyReadable(u readNotifier, f func()) (stop func() bool) {
 		go n.wait()
 	}
 	return n.stop
-}
-
-// leaseNotify makes sure, for a NotifyReadable, that d's leases cover a
-// byte, as a read would: a Budget whose step has a Limit or Pause moves to
-// d's limiter, for the probe to look at. It returns the error that TryRead
-// would return for the leases, such as ErrBudgetExhausted.
-func (d *direction) leaseNotify() error {
-	for {
-		d.recheck()
-		if d.state.Load()&dirLeased == 0 {
-			return nil
-		}
-		_, err := d.allow(1, false, nil)
-		if !errors.Is(err, errRecheck) {
-			return err
-		}
-	}
 }
 
 // pendingNotify is a NotifyReadable waiting for the read limit before it
@@ -338,13 +321,17 @@ type NotifyConn struct {
 // data, it returns what the wrapped connection's TryRead returns, an error
 // whose WouldBlock method reports true; where it would wait for the read
 // limit, it returns ErrWouldBlock. What it reads is charged and counted as
-// Read charges and counts it.
+// Read charges and counts it. WithDrop discards datagrams that would wait
+// for the read limit and tries the next datagram without blocking.
 func (c *NotifyConn) TryRead(b []byte) (int, error) { return c.tryRead(c.u, b) }
 
 // NotifyReadable calls f once TryRead would not block: once the read limit
 // has no debt and the wrapped connection is readable, or on Close or when
 // the read deadline passes. It returns a function that stops the call, as
-// the wrapped connection's NotifyReadable does.
+// the wrapped connection's NotifyReadable does. WithDrop on a datagram
+// connection uses the wrapped connection's readiness without waiting for
+// the read limit. TryRead may discard the available datagrams and report
+// that the wrapped connection would block.
 func (c *NotifyConn) NotifyReadable(f func()) (stop func() bool) {
 	return c.notifyReadable(c.u, f)
 }
