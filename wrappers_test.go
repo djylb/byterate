@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,15 +12,6 @@ import (
 	"testing"
 	"time"
 )
-
-// zeroCopyFile is a source that the zero-copy paths take for a file. Like
-// the reader an *os.File hands io.Copy, it has no WriteTo.
-type zeroCopyFile struct{ r *bytes.Reader }
-
-func (f zeroCopyFile) Read(b []byte) (int, error) { return f.r.Read(b) }
-
-func (zeroCopyFile) SyscallConn() (syscall.RawConn, error) { return nil, errors.ErrUnsupported }
-func (zeroCopyFile) Stat() (fs.FileInfo, error)            { return nil, errors.ErrUnsupported }
 
 // copyConn records the copies that a wrapper hands its ReadFrom, which a
 // socket would make with sendfile or splice.
@@ -39,7 +29,7 @@ func (c *copyConn) ReadFrom(r io.Reader) (int64, error) {
 	if !ok {
 		return 0, errors.New("ReadFrom without a limit: it would bypass the limiter")
 	}
-	if _, ok := lr.R.(zeroCopyFile); !ok {
+	if _, ok := lr.R.(*os.File); !ok {
 		return 0, errors.New("ReadFrom of a reader that is not the file")
 	}
 	c.chunks = append(c.chunks, lr.N)
@@ -48,34 +38,40 @@ func (c *copyConn) ReadFrom(r io.Reader) (int64, error) {
 
 func (*copyConn) SyscallConn() (syscall.RawConn, error) { return nil, errors.ErrUnsupported }
 
-// io.Copy to a wrapper hands the wrapped connection's ReadFrom a grant at a
-// time, as a limited reader of the file itself, so that sendfile still
-// works, and never past a Budget's stop; other sources go through Write.
-func TestReadFromForwardsGrants(t *testing.T) {
+// A custom sink gets only Write, even when its source qualifies for sendfile.
+func TestReadFromUsesWriteForCustomSink(t *testing.T) {
 	data := bytes.Repeat([]byte("0123456789"), 100_000) // 1 MB
 	budget := stopAfter(700_000)
 	rate := NewRate(1 << 40)
 	inner := &copyConn{}
 	c := NewConn(inner, WithLimiter(NewHierarchy(rate, budget)))
-	n, err := io.Copy(c, zeroCopyFile{bytes.NewReader(data)})
+	path := filepath.Join(t.TempDir(), "data")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	n, err := c.ReadFrom(f)
 	if n != 700_000 || !errors.Is(err, ErrBudgetExhausted) {
 		t.Fatalf("io.Copy = %d, %v; want 700000 and ErrBudgetExhausted", n, err)
 	}
-	if !bytes.Equal(inner.got.Bytes(), data[:n]) || inner.writes != 0 {
-		t.Fatalf("copied %d bytes in %d writes, want the file's first %d through ReadFrom", inner.got.Len(), inner.writes, n)
+	if !bytes.Equal(inner.got.Bytes(), data[:n]) || inner.writes == 0 || len(inner.chunks) != 0 {
+		t.Fatalf("copied %d bytes in %d writes, want the file's first %d through Write", inner.got.Len(), inner.writes, n)
 	}
-	for _, chunk := range inner.chunks {
-		if chunk > copyChunk {
-			t.Fatalf("a grant of %d bytes, want at most %d", chunk, copyChunk)
-		}
-	}
+
 	if budget.Used() != n || metered(rate) != n {
 		t.Fatalf("charged %d and %d, want the %d copied", budget.Used(), metered(rate), n)
 	}
 
 	// A LimitedReader of the file is unwrapped and kept in step.
 	inner = &copyConn{}
-	lr := &io.LimitedReader{R: zeroCopyFile{bytes.NewReader(data)}, N: 300_000}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	lr := &io.LimitedReader{R: f, N: 300_000}
 	if n, err := any(NewConn(inner, WithLimiter(NewRate(1<<40)))).(io.ReaderFrom).ReadFrom(lr); n != 300_000 || err != nil || lr.N != 0 {
 		t.Fatalf("ReadFrom(LimitedReader) = %d, %v with %d left; want 300000, nil, 0", n, err, lr.N)
 	}
@@ -87,21 +83,57 @@ func TestReadFromForwardsGrants(t *testing.T) {
 	}
 }
 
-// io.Copy from a wrapper hands the destination's ReadFrom a grant at a time
-// of the wrapped reader, and charges what arrived.
-func TestWriteToForwardsGrants(t *testing.T) {
-	data := bytes.Repeat([]byte("abcdefghij"), 100_000)
-	rate := NewRate(1 << 40)
-	src := NewReader(zeroCopyFile{bytes.NewReader(data)}, WithLimiter(rate))
-	dst := &copyConn{}
-	if n, err := io.Copy(dst, src); n != int64(len(data)) || err != nil {
-		t.Fatalf("io.Copy = %d, %v; want %d, nil", n, err, len(data))
+// A custom ReaderFrom may keep the source it is given. It only gets
+// access through the wrapper and all bytes it consumes are counted.
+type retainingSink struct {
+	copyConn
+	source io.Reader
+}
+
+func (w *retainingSink) ReadFrom(r io.Reader) (int64, error) {
+	w.source = r
+	var buf [32]byte
+	_, err := io.ReadFull(r, buf[:])
+	if err != nil {
+		return 0, err
 	}
-	if !bytes.Equal(dst.got.Bytes(), data) || len(dst.chunks) < 2 {
-		t.Fatalf("copied %d bytes in %d grants, want all of them in grants", dst.got.Len(), len(dst.chunks))
+	return 1, io.ErrShortWrite
+}
+func TestWriteToCountsSourceConsumption(t *testing.T) {
+	rate := NewRate(0)
+	s := NewReader(bytes.NewReader(make([]byte, 100)), WithLimiter(rate))
+	dst := &retainingSink{}
+	n, err := s.WriteTo(dst)
+	if n != 1 || !errors.Is(err, io.ErrShortWrite) || metered(rate) != 32 {
+		t.Fatal(n, err, metered(rate))
 	}
-	if got := metered(rate); got != int64(len(data)) {
-		t.Fatalf("metered %d, want %d", got, len(data))
+	s.SetLimiters(stopAfter(0), nil)
+	if _, err = dst.source.Read(make([]byte, 1)); !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatal(err)
+	}
+}
+
+// A partial destination write cannot restore bytes already read from a
+// LimitedReader. Its remaining range and the writer's account diverge.
+func (w *retainingSink) Write([]byte) (int, error) { return 1, io.ErrShortWrite }
+
+func TestReadFromShortSink(t *testing.T) {
+	b := NewBudget()
+	sink := &retainingSink{}
+	dst := NewWriter(sink, WithLimiter(b))
+	defer func() { _ = dst.Close() }()
+	file, err := os.CreateTemp(t.TempDir(), "source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	if err = file.Truncate(100); err != nil {
+		t.Fatal(err)
+	}
+	src := &io.LimitedReader{R: file, N: 40}
+	n, err := dst.ReadFrom(src)
+	if n != 1 || !errors.Is(err, io.ErrShortWrite) || src.N != 0 || b.Used() != 1 || sink.source != nil {
+		t.Fatal(n, err, src.N, b.Used())
 	}
 }
 

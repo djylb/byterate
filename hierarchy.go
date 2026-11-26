@@ -52,15 +52,28 @@ func NewHierarchy(limiters ...Limiter) Reserver {
 			return r
 		}
 	}
+	h.prepareBuffers()
 	return h
 }
 
 // hierarchy is the Limiter of NewHierarchy: its levels that limit, in order,
 // and the views of Counters, counted once the others accept a charge.
 type hierarchy struct {
-	lv     []level
-	views  []level
-	others bool // a level of lv is not a Rate
+	groups  []groupStamp // ancestors whose hook counters this direction charges
+	write   bool
+	buffers hierarchyBuffers
+	lv      []level
+	views   []level
+	others  bool // a level of lv is not a Rate
+}
+
+// prepareBuffers provisions an uncontended call before publishing the hierarchy.
+func (h *hierarchy) prepareBuffers() {
+	const inline = len(receipt{}.fixed)
+	if n := len(h.lv) + len(h.groups) - inline; n > 0 {
+		h.buffers.entries.prepare(n)
+		h.buffers.waits.prepare(n)
+	}
 }
 
 // add adds the levels of l, unless they are nil or already in h.
@@ -109,17 +122,20 @@ func (h *hierarchy) has(l Limiter) bool {
 	return false
 }
 
-func (h *hierarchy) levels() levels { return levels{lv: h.lv, views: h.views, others: h.others} }
+func (h *hierarchy) levels() levels {
+	return levels{buffers: &h.buffers, lv: h.lv, views: h.views, others: h.others, groups: h.groups, write: h.write}
+}
 
 func (h *hierarchy) Wait(ctx context.Context, n int64) error {
 	if n <= 0 {
 		return nil
 	}
 	v := h.levels()
-	if !h.others && h.views == nil {
+	if !h.others && h.views == nil && len(h.groups) == 0 {
 		return v.waitRates(ctx, nil, n)
 	}
 	var rc receipt
+	defer rc.extra.release()
 	_, err := v.wait(ctx, nil, n, cutNone, &rc)
 	return err
 }
@@ -129,6 +145,7 @@ func (h *hierarchy) TryWait(n int64) error {
 		return nil
 	}
 	var rc receipt
+	defer rc.extra.release()
 	v := h.levels()
 	return v.tryWait(n, nowNs(), &rc)
 }
@@ -145,7 +162,7 @@ func (h *hierarchy) Ready(ctx context.Context, n int64) (int64, error) {
 		return n, nil
 	}
 	v := h.levels()
-	return v.ready(ctx, nil, n, false)
+	return v.ready(ctx, nil, n, false, false)
 }
 
 func (h *hierarchy) Charge(n int64) error {

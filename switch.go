@@ -21,7 +21,8 @@ import (
 // All methods are safe for concurrent use and on a nil *Switch, which never
 // limits. The zero value passes everything until Set.
 type Switch struct {
-	st atomic.Pointer[switchState]
+	st      atomic.Pointer[switchState]
+	buffers hierarchyBuffers
 }
 
 // switchState is one Limiter of a Switch, the channel that Set closes when
@@ -29,7 +30,7 @@ type Switch struct {
 type switchState struct {
 	t       target
 	self    [1]level
-	changed chan struct{}
+	changed *changeSignal
 }
 
 // noSwitchState is the state of a zero Switch: no Limiter, never changed by
@@ -45,7 +46,7 @@ func NewSwitch(l Limiter) *Switch {
 }
 
 func (s *Switch) newState(l Limiter) *switchState {
-	st := &switchState{self: [1]level{{l: s, kind: kindSwitch}}, changed: make(chan struct{})}
+	st := &switchState{self: [1]level{{l: s, kind: kindSwitch}}, changed: newChangeSignal()}
 	st.t.init(l)
 	return st
 }
@@ -71,7 +72,7 @@ func (s *Switch) Set(l Limiter) {
 // swap makes s pass charges on to l, as Set does, without the check.
 func (s *Switch) swap(l Limiter) {
 	if old := s.st.Swap(s.newState(l)); old != nil {
-		close(old.changed)
+		old.changed.close()
 	}
 }
 
@@ -97,6 +98,7 @@ func (s *Switch) Wait(ctx context.Context, n int64) error {
 		return nil // no Limiter, so nothing to wait for
 	}
 	var rc receipt
+	defer rc.extra.release()
 	_, err := waitOn(ctx, st.self[:], nil, n, cutNone, &rc)
 	return err
 }
@@ -109,6 +111,7 @@ func (s *Switch) TryWait(n int64) error {
 		return nil
 	}
 	var rc receipt
+	defer rc.extra.release()
 	return st.t.tryWait(n, nowNs(), &rc)
 }
 

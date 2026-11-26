@@ -188,7 +188,7 @@ func TestNoLeaseAfterClose(t *testing.T) {
 	_, _ = c.Write(make([]byte, 10))
 	_ = c.Close()
 	setWrite(g, NewHierarchy(b, NewRate(1<<40))) // a change the next I/O applies
-	c.write.recheck()                            // as a Write racing Close does
+	c.write.recheck(nil)                         // as a Write racing Close does
 	if n := b.lessees.n.Load(); n != 0 {
 		t.Fatalf("%d leases after Close", n)
 	}
@@ -223,7 +223,7 @@ func TestCacheLinePadding(t *testing.T) {
 		size, need uintptr
 	}{
 		{"Rate", unsafe.Sizeof(Rate{}), unsafe.Sizeof(rateFields{})},
-		{"meterSide", unsafe.Sizeof(meterSide{}), 16},
+		{"meterSide", unsafe.Sizeof(meterSide{}), unsafe.Sizeof(meterCount{})},
 		{"stripeCell", unsafe.Sizeof(stripeCell{}), 16},
 	} {
 		lines := (x.need + cacheLineSize - 1) / cacheLineSize

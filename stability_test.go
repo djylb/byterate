@@ -204,18 +204,12 @@ func TestConcurrentDeadlineSettersStayConsistent(t *testing.T) {
 			}()
 			<-inner.entered
 			go func() { second <- c.SetReadDeadline(future) }()
-			// A serialized setter waits for the first setter to finish. A broken
-			// wrapper lets it finish early; retain its result before releasing the first.
-			select {
-			case err := <-second:
-				second <- err
-			case <-time.After(20 * time.Millisecond):
-			}
+			// Complete the later setter while the first is still on the
+			// stack of the underlying setter, as in a reentrant callback.
+			secondErr := <-second
 			close(inner.release)
-			for _, result := range []<-chan error{done, second} {
-				if err := <-result; err != nil {
-					t.Fatal(err)
-				}
+			if firstErr := <-done; firstErr != nil || secondErr != nil {
+				t.Fatal(firstErr, secondErr)
 			}
 			inner.mu.Lock()
 			last := inner.last
@@ -226,7 +220,7 @@ func TestConcurrentDeadlineSettersStayConsistent(t *testing.T) {
 			// Create debt after the interleaving, since real time elapsed during
 			// it. Keep it above shortWaitNs so the wait watches the deadline
 			// even without the short-wait fix.
-			genOf(r).tat.Store(nowNs() + int64(5*time.Millisecond))
+			genOf(r).tat.current.Load().at.Store(nowNs() + int64(5*time.Millisecond))
 			if n, err := c.Read(make([]byte, 1)); n != 1 || err != nil {
 				t.Fatalf("Read = %d, %v; limiter still uses the superseded deadline", n, err)
 			}
@@ -275,7 +269,7 @@ func TestShortWaitAllocatesNothing(t *testing.T) {
 		// Spend the burst before each charge, so that each 1 KiB charge
 		// waits about 1 ms however late the previous sleep woke.
 		if now := nowNs(); g.tat.Load() < now {
-			g.tat.Store(now)
+			g.tat.current.Load().at.Store(now)
 		}
 		_ = r.Wait(bg, 1<<10)
 	}

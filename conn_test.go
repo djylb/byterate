@@ -240,8 +240,8 @@ func TestConnKeepsNetConnBehavior(t *testing.T) {
 	if conn.LocalAddr() != client.LocalAddr() || conn.RemoteAddr() != client.RemoteAddr() {
 		t.Fatalf("addresses = %v/%v, want %v/%v", conn.LocalAddr(), conn.RemoteAddr(), client.LocalAddr(), client.RemoteAddr())
 	}
-	if raw := any(conn).(interface{ RawConn() net.Conn }).RawConn(); raw != client {
-		t.Fatalf("RawConn() = %v, want wrapped conn", raw)
+	if _, ok := any(conn).(interface{ RawConn() net.Conn }); ok {
+		t.Fatal("wrapper exposes raw I/O")
 	}
 	if err := conn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
 		t.Fatalf("SetReadDeadline() error = %v", err)
@@ -275,7 +275,7 @@ func TestConnNilArguments(t *testing.T) {
 	client, server := net.Pipe()
 	defer func() { _ = client.Close() }()
 	defer func() { _ = server.Close() }()
-	if got := NewConn(client, WithLimiter(nil)); got.RawConn() != client || got.write.state.Load() != 0 {
+	if got := NewConn(client, WithLimiter(nil)); got.write.state.Load() != 0 {
 		t.Fatalf("NewConn(c, WithLimiter(nil)) does not wrap c on the fast path")
 	}
 	conn := NewConn(nil, WithLimiter(NewRate(1024)))

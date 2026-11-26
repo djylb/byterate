@@ -287,8 +287,8 @@ func ExampleBudget_Lease() {
 	if err != nil {
 		return // byterate.ErrBudgetExhausted
 	}
-	sent := int64(1000) // pass up to lease.Bytes bytes here
+	sent := int64(1000) // pass up to lease.Bytes() bytes here
 	quota.Settle(lease, sent)
-	fmt.Println(lease.Bytes, quota.Used(), quota.Remaining())
+	fmt.Println(lease.Bytes(), quota.Used(), quota.Remaining())
 	// Output: 4096 1000 9000
 }

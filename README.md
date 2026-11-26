@@ -84,6 +84,11 @@ readBps, writtenBps := user.Traffic().Throughput()
 tunnel.SetParent(otherUser)            // move the tunnel, its connections with it
 ```
 
+`Close` releases the slot once operations using leases or limiters have
+accounted for their results. Such an operation may finish after `Close`
+returns. An unlimited operation already in the underlying I/O still
+contributes its final bytes to the Meter, Group and registered Counters.
+
 `OpenPacketConn` and `OpenStream` do the same as `NewPacketConn` and
 `NewStream`. The options of the wrappers apply to `Open` too:
 
@@ -148,7 +153,7 @@ bytes itself can lease too:
 
 ```go
 lease, err := daily.Lease(1 << 20) // up to 1 MiB, ErrBudgetExhausted once stopped
-// pass up to lease.Bytes bytes
+// pass up to lease.Bytes() bytes
 daily.Settle(lease, sent)          // give back what was not used
 ```
 
@@ -288,7 +293,8 @@ once: its credit, or without credit about 20 ms of traffic.
 
 - A `Write` sends its bytes a grant at a time, so a large `Write` neither
   bursts past the limit nor holds a shared limit while other connections wait.
-  Concurrent limited `Write`s on one connection do not interleave.
+  A stream limited only by Rates serializes concurrent writes. Limits
+  that invoke user code allow reentrant writes between grants.
 - A `Read` first waits until the limit has no debt, then reads at most a grant.
   A reader in debt leaves the data with the sender, and a reader waiting for
   data holds no share of the limit. Readers waiting on one shared limit read
@@ -369,25 +375,21 @@ back what the other connections' leases hold unused before it refuses
 bytes, so any one connection can use it up to its stop.
 
 `Reset`, `SetUsed`, `SetSteps`, `SetExpiry` and the expiry itself take
-every lease back at once: the next read or write leases under the change,
-and what passes after a `Reset` counts in the new period. The bounds that
-remain:
+unused credit back from the wrappers at once. The next admission uses
+the new configuration. In-flight transfers settle as follows:
 
 - a read counts what arrived after it, so concurrent reads on one
   direction of a connection, and a read in progress when its lease is taken
   back, can pass the lease by what each reads, which then counts as used;
-- a write that fails or is cut short after a `Reset` or `SetUsed` took its
-  lease back, and another write of the connection leased again, leaves its
-  unsent bytes to the new lease, which the new period then does not count;
-- a write that fails or is cut short after `SetLimiters` took a `Budget`
-  off its connection keeps its unsent bytes charged to that `Budget`;
+- a short or failed write refunds its unsent bytes to the accounts and periods
+  that granted them, including a Budget removed by `SetLimiters`. A new period
+  keeps its own usage after `Reset` or `SetUsed`;
 - the expiry takes leases back when its timer fires, so a read or write
   already admitted then completes;
 - `OnStep` reports a step once the bytes that passed reach it, not when a
   lease reaches it, so a lease taken back unused reports nothing, and each
-  step at most once a period; a connection that reaches a step finds it at
-  its next read, write or `Close`, and a step applies from its `After` in
-  each connection's leases.
+  step at most once a period. A completed chunk can trigger the callback
+  before the next chunk waits on the new step.
 
 `Close` gives back what a lease did not use; a wrapper dropped without
 `Close` gives it back once the garbage collector finds it.
@@ -420,13 +422,12 @@ together with its group or an ancestor.
 wait in progress on a `Rate` of the old one ends, is refunded there, and
 starts over on the new one. A wrapper's `SetLimiters` does the same.
 
-**Refunds.** The wrappers, hierarchies, switches, budgets and groups keep a
-receipt of each charge and refund exactly what it took: a `Rate` only within
-the generation it charged, a `Budget` within the period, also inside a
-`Switch` or a budget step. A direct `Refund(n)` has no receipt: it gives the
-bytes back to the limiter as it is now, so call it only for bytes the same
-limiter charged since its last `Enable`, `Reset`, `SetUsed` or `Set`, such as
-the unsent part of a `Wait` of your own.
+**Refunds.** A direct `Refund(n)` applies to the current account. A Budget
+unwinds its current period's direct charges in reverse order, including
+the step limiters and generations that took them. A `Lease` identifies its
+issuing Budget and period. A `Grant` retains the built-in accounts that
+accepted the reservation. Use their settlement methods to return unused
+credit across configuration changes.
 
 **Throughput.** `Counter.Throughput` reports the average between the last
 two samples, the first reading 0: the bytes between two samples count
@@ -448,16 +449,21 @@ max)` does the same without waiting, or takes nothing and returns
 add up to more than the limit, however many goroutines share it; a
 hierarchy takes them on every level or on none, and unlike `Wait`, a
 canceled or refused `Acquire` keeps nothing. `NewHierarchy` and a Group's
-`Reads` and `Writes` return a `Reserver`.
+`Reads` and `Writes` return a `Reserver`. Use `Reserve` when the limit can
+change during the transfer. The grant keeps the accounts that accepted the
+reservation and settles a short transfer against those accounts once.
+A group grant retains the original ancestors' counters across moves. A reservation
+against a custom limiter returns `errors.ErrUnsupported` because its refund
+destination cannot be captured. Use `Acquire` for custom limits.
 
 ```go
 l := byterate.NewHierarchy(user, global)
-n, err := l.Acquire(ctx, 1, int64(len(buf)))
+grant, err := byterate.Reserve(ctx, l, 1, int64(len(buf)))
 if err != nil {
 	return err
 }
-m, err := src.Read(buf[:n])
-l.Refund(n - int64(m))
+m, err := src.Read(buf[:grant.Bytes()])
+grant.Settle(int64(m))
 ```
 
 ## Writing a Limiter
@@ -481,10 +487,11 @@ cost per attached connection, and a Group those of its children; opening and
 closing a connection registers it with its own Group alone, so connections
 of different Groups open and close without contending.
 
-Charges are lock-free; a refund takes the `Rate`'s lock briefly. A throttled
+Lease admissions and refills use atomics. Configuration changes revoke idle credit.
+Uncharged completions racing with close post their final byte counts to
+the original registrations. A refund applies to the timestamp and generation that own the charge. A throttled
 connection reuses one timer per direction and does not allocate per `Read` or
-`Write` while a write charges up to eight limiters, a `Budget` and the
-limiter of its step counting as two. `Wait` and `Ready` called directly make
+`Write` after its timers and any overflow storage for the active hierarchy are warm. `Wait` and `Ready` called directly make
 a timer for each wait that needs one. Waits of up to 200 µs are accumulated
 as debt rather than slept. Callers waiting on a shared `Rate` are spread over
 several channels, so that many throttled connections do not contend on one.
@@ -498,7 +505,8 @@ the connection, or the one at the other end, a chunk of at most 256 KiB at a
 time as an `io.LimitedReader`, within the limit and the leases, so
 `sendfile` from files and, on Linux, `splice` between sockets still move the
 data; a change of limit applies from the next chunk. Other copies go through
-`Read` and `Write`.
+`Read` and `Write`. Datagram wrappers return `errors.ErrUnsupported` from
+stream bulk-copy methods. Use explicit packet-sized reads and writes for them.
 
 A connection or stream that reads without blocking and tells when it becomes
 readable, with methods `TryRead(p []byte) (int, error)` and

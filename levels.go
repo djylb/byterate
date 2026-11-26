@@ -85,14 +85,23 @@ func (lv *level) count(n int64) {
 	}
 }
 
+type hierarchyBuffers struct {
+	entries bufferList[entry]
+	waits   bufferList[levelWait]
+}
+
 // levels are the levels that a charge goes to: those that limit, then the
 // views of Counters, counted once the others accept. switchCh, when set, is
 // the channel that the Switch they came through closes when it changes
 // limiter.
 type levels struct {
+	groups   []groupStamp
+	write    bool
+	buffers  *hierarchyBuffers
 	lv       []level
 	views    []level
-	switchCh <-chan struct{}
+	switchCh *changeSignal
+	path     *changeSignal
 	others   bool // a level of lv is not a Rate
 }
 
@@ -101,10 +110,14 @@ type levels struct {
 func expand(one []level) levels {
 	switch one[0].kind {
 	case kindSwitch:
-		st := one[0].l.(*Switch).state()
+		sw := one[0].l.(*Switch)
+		st := sw.state()
 		v := st.t.fixed
 		if v.lv == nil {
 			v = expandFixed(st.t.one[:])
+		}
+		if v.buffers == nil && sw != nil {
+			v.buffers = &sw.buffers
 		}
 		v.switchCh = st.changed
 		return v
@@ -153,20 +166,9 @@ func (t *target) init(l Limiter) {
 // limiter returns the Limiter, nil for none.
 func (t *target) limiter() Limiter { return t.one[0].l }
 
-// wait charges size bytes and waits, as levels.wait does.
-func (t *target) wait(ctx context.Context, tm *waitTimer, size int64, c cut, rc *receipt) (int64, error) {
-	if t.fixed.lv != nil {
-		return t.fixed.wait(ctx, tm, size, c, rc)
-	}
-	return waitOn(ctx, t.one[:], tm, size, c, rc)
-}
-
 // ready waits until the Limiter is ready, as levels.ready does.
 func (t *target) ready(ctx context.Context, tm *waitTimer, size int64, whole bool) (int64, error) {
-	if t.fixed.lv != nil {
-		return t.fixed.ready(ctx, tm, size, whole)
-	}
-	return readyOn(ctx, t.one[:], tm, size, whole)
+	return readyOnParent(ctx, t.one[:], tm, size, whole, nil, false)
 }
 
 // check reports what tryWait would refuse size bytes at now with, as
@@ -195,7 +197,7 @@ func (t *target) charge(n int64) error { return t.chargeFlow(n, nil) }
 // through the sparse lanes, its bytes go to those lanes too.
 func (t *target) chargeFlow(n int64, f *waitTimer) error {
 	if t.fixed.lv != nil {
-		return t.fixed.chargeFlow(n, f)
+		return t.fixed.chargeFlow(n, f, nil)
 	}
 	return chargeOn(t.one[:], n, f)
 }
@@ -203,11 +205,15 @@ func (t *target) chargeFlow(n int64, f *waitTimer) error {
 // waitOn charges size bytes to the level one[0] and waits, as levels.wait
 // does, starting over on the new Limiter when a Switch changes it.
 func waitOn(ctx context.Context, one []level, t *waitTimer, size int64, c cut, rc *receipt) (int64, error) {
+	return waitOnParent(ctx, one, t, size, c, rc, nil)
+}
+func waitOnParent(ctx context.Context, one []level, t *waitTimer, size int64, c cut, rc *receipt, parent *changeSignal) (int64, error) {
 	for {
 		v := expand(one)
+		v.path = parent.with(v.switchCh)
 		m := rc.mark()
 		n, err := v.wait(ctx, t, size, c, rc)
-		if !errors.Is(err, errSwitched) {
+		if !errors.Is(err, errSwitched) || parent.changed() {
 			return n, err
 		}
 		rc.refundFrom(m, n)
@@ -217,10 +223,15 @@ func waitOn(ctx context.Context, one []level, t *waitTimer, size int64, c cut, r
 // readyOn waits until the level one[0] is ready, as levels.ready does,
 // starting over on the new Limiter when a Switch changes it.
 func readyOn(ctx context.Context, one []level, t *waitTimer, size int64, whole bool) (int64, error) {
+	return readyOnParent(ctx, one, t, size, whole, nil, false)
+}
+func readyOnParent(ctx context.Context, one []level, t *waitTimer, size int64, whole bool, parent *changeSignal, bound bool) (int64, error) {
 	for {
 		v := expand(one)
-		n, err := v.ready(ctx, t, size, whole)
-		if !errors.Is(err, errSwitched) {
+		v.path = parent.with(v.switchCh)
+
+		n, err := v.ready(ctx, t, size, whole, bound)
+		if !errors.Is(err, errSwitched) || parent.changed() {
 			return n, err
 		}
 	}
@@ -230,7 +241,7 @@ func readyOn(ctx context.Context, one []level, t *waitTimer, size int64, whole b
 // does.
 func chargeOn(one []level, n int64, f *waitTimer) error {
 	v := expand(one)
-	return v.chargeFlow(n, f)
+	return v.chargeFlow(n, f, nil)
 }
 
 // allowance returns how much of size the Rate levels let through at now in
@@ -282,15 +293,19 @@ func requeue(size, q int64) (int64, bool) {
 // Ready then only has to allow. It charges nothing. t is the timer to wait
 // in, nil for one per wait; v's switchCh, when closed, ends the wait with
 // errSwitched.
-func (v *levels) ready(ctx context.Context, t *waitTimer, size int64, whole bool) (int64, error) {
+func (v *levels) ready(ctx context.Context, t *waitTimer, size int64, whole, bound bool) (int64, error) {
 	// The other levels first, so that one refusing, such as an exhausted
 	// Budget, does so before the Rates make the caller wait.
-	size, err := v.readyOthers(ctx, t, size, whole)
+	size, err := v.readyOthers(ctx, t, size, whole, bound)
 	if err != nil {
 		return 0, err
 	}
 	now := nowNs()
 	var waits waitSet
+	if v.buffers != nil {
+		waits.extra.slot = &v.buffers.waits
+	}
+	defer waits.extra.release()
 	lane, fair := false, false
 	for i := range v.lv {
 		r := v.lv[i].rate
@@ -314,7 +329,7 @@ func (v *levels) ready(ctx context.Context, t *waitTimer, size int64, whole bool
 		t.noteFlow(now, waits.longest(now), 0, lane)
 	}
 	if waits.n > 0 {
-		if err := waits.sleep(ctx, t, v.switchCh); err != nil {
+		if err := waits.sleep(ctx, t, v.path); err != nil {
 			return 0, err
 		}
 		now = nowNs()
@@ -333,14 +348,18 @@ func (v *levels) ready(ctx context.Context, t *waitTimer, size int64, whole bool
 // is recorded to give back.
 func (v *levels) waitRates(ctx context.Context, t *waitTimer, size int64) error {
 	var waits waitSet
+	if v.buffers != nil {
+		waits.extra.slot = &v.buffers.waits
+	}
+	defer waits.extra.release()
 	now := nowNs()
 	if v.reserve(size, now, nil, &waits, t) && t != nil {
 		t.noteFlow(now, waits.longest(now), size, false)
 	}
-	return waits.sleep(ctx, t, v.switchCh)
+	return waits.sleep(ctx, t, v.path)
 }
 
-func (v *levels) readyOthers(ctx context.Context, t *waitTimer, size int64, whole bool) (int64, error) {
+func (v *levels) readyOthers(ctx context.Context, t *waitTimer, size int64, whole, bound bool) (int64, error) {
 	if !v.others {
 		return size, nil
 	}
@@ -352,11 +371,14 @@ func (v *levels) readyOthers(ctx context.Context, t *waitTimer, size int64, whol
 		case kindNone, kindRate, kindCountReads, kindCountWrites:
 			continue
 		case kindBudget:
-			n, err = lv.l.(*Budget).ready(ctx, t, size, v.switchCh)
+			n, err = lv.l.(*Budget).ready(ctx, t, size, v.path, bound)
 		case kindOther:
-			n, err = lv.l.Ready(ctx, size)
+			if bound {
+				return 0, errors.ErrUnsupported
+			}
+			n, err = v.customReady(ctx, lv, size)
 		default:
-			n, err = readyOn(ctx, v.lv[i:i+1], t, size, whole)
+			n, err = readyOnParent(ctx, v.lv[i:i+1], t, size, whole, v.path, bound)
 		}
 		if err != nil {
 			return 0, err
@@ -371,10 +393,11 @@ func (v *levels) readyOthers(ctx context.Context, t *waitTimer, size int64, whol
 // charge takes n transferred bytes on every level: as debt on the Rates,
 // which the next ready waits for, and through Charge on the others. Every
 // level keeps the charge; it returns the first error of the others.
-func (v *levels) charge(n int64) error { return v.chargeFlow(n, nil) }
+func (v *levels) charge(n int64) error { return v.chargeFlow(n, nil, nil) }
 
 // chargeFlow is charge for the flow f, as target.chargeFlow.
-func (v *levels) chargeFlow(n int64, f *waitTimer) error {
+func (v *levels) chargeFlow(n int64, f *waitTimer, rc *receipt) error {
+	rc.useBuffer(v.buffers)
 	now := nowNs()
 	lane, noted := false, f == nil
 	var first error
@@ -384,29 +407,61 @@ func (v *levels) chargeFlow(n int64, f *waitTimer) error {
 		switch lv.kind {
 		case kindNone:
 		case kindRate:
-			lv.rate.reserveAt(n, now)
+			wait, g, charged, debt := lv.rate.reserveCore(n, now)
+			lv.rate.notifyReserved(wait)
+			if charged && rc != nil {
+				rc.addRate(lv.rate, g, debt)
+			}
 			if !noted && lv.rate.fair.Load() {
 				noted, lane = true, f.laneCharge()
 				f.received(n)
 			}
-			if lane {
-				lv.rate.chargeSparse(n, now)
+			if lane && debt {
+				lv.rate.chargeSparse(g, n, now)
 			}
-		case kindBudget, kindOther:
+		case kindBudget:
+			err = lv.l.(*Budget).charge(n, rc)
+		case kindOther:
 			err = lv.l.Charge(n)
+			if rc != nil {
+				rc.add(entry{l: lv.l, src: lv})
+			}
 		case kindCountReads, kindCountWrites:
 			lv.count(n)
+			if rc != nil {
+				rc.add(entry{l: lv.l})
+			}
 		default:
-			err = chargeOn(v.lv[i:i+1], n, f)
+			inner := expand(v.lv[i : i+1])
+			err = inner.chargeFlow(n, f, rc)
 		}
 		if err != nil && first == nil {
 			first = err
 		}
 	}
-	for i := range v.views {
-		v.views[i].count(n)
-	}
+	v.count(n, rc)
 	return first
+}
+
+// Each group hook binds its own and its ancestors' actual counters before
+// returning the receipt. Subsequent moves and counter replacements can then
+// change neither end of a refund.
+func (v *levels) count(n int64, rc *receipt) {
+	rc.count(v.views, n)
+	for _, stamp := range v.groups {
+		c := stamp.g.billingCounter()
+		var l Limiter
+		if v.write {
+			c.add(0, n)
+			l = c.writes()
+		} else {
+			c.add(n, 0)
+			l = c.reads()
+		}
+		if rc != nil {
+			rc.add(entry{l: l})
+		}
+	}
 }
 
 // refund gives back n bytes to every level, without a receipt.
@@ -416,9 +471,7 @@ func (v *levels) refund(n int64) {
 			l.Refund(n)
 		}
 	}
-	for i := range v.views {
-		v.views[i].l.Refund(n)
-	}
+	v.count(-n, nil)
 }
 
 // cut says how much of a charge levels.wait may take.
@@ -459,9 +512,10 @@ func cutOf(whole bool) cut {
 // the wait, the charges stay in rc. rc may be nil for a whole charge of
 // Rates alone, which no level refuses and nobody refunds.
 func (v *levels) wait(ctx context.Context, t *waitTimer, size int64, c cut, rc *receipt) (int64, error) {
+	rc.useBuffer(v.buffers)
 	// The other levels first, also for a whole charge, so that one refusing
 	// does so before the others take the bytes and have to give them back.
-	size, err := v.readyOthers(ctx, t, size, c != cutAll)
+	size, err := v.readyOthers(ctx, t, size, c != cutAll, rc != nil && rc.bound)
 	if err != nil {
 		return 0, err
 	}
@@ -471,11 +525,16 @@ func (v *levels) wait(ctx context.Context, t *waitTimer, size int64, c cut, rc *
 		size = v.allowance(size, now)
 	}
 	var waits waitSet
+	if v.buffers != nil {
+		waits.extra.slot = &v.buffers.waits
+	}
+	defer waits.extra.release()
 	fair := v.reserve(size, now, rc, &waits, t)
 	if c == cutAll && waits.n > 0 {
 		if q, ok := requeue(size, v.quantum()); ok {
 			rc.refundFrom(m, size)
-			waits = waitSet{}
+			waits.n = 0
+			waits.extra.items = waits.extra.items[:0]
 			size = q
 			now = nowNs()
 			v.reserve(size, now, rc, &waits, t)
@@ -495,18 +554,18 @@ func (v *levels) wait(ctx context.Context, t *waitTimer, size int64, c cut, rc *
 			if isCanceled(ctx, err) {
 				// It kept the charge, so the views count it, for a refund
 				// to take off.
-				rc.count(v.views, size)
+				v.count(size, rc)
 				return size, err
 			}
 			rc.refundFrom(m, size)
 			return 0, err
 		}
 	}
-	rc.count(v.views, size)
+	v.count(size, rc)
 	// A Budget's cut leaves the Rates' waits as they were for the larger
 	// size, which the refund shortened for the next charger: this one
 	// waits at most the cut bytes' time too long.
-	return size, waits.sleep(ctx, t, v.switchCh)
+	return size, waits.sleep(ctx, t, v.path)
 }
 
 // waitOthers charges size bytes to the levels of v other than Rates, which
@@ -525,17 +584,19 @@ func (v *levels) waitOthers(ctx context.Context, t *waitTimer, size int64, c cut
 		case kindNone, kindRate:
 		case kindCountReads, kindCountWrites:
 			// A view alone, as the levels of a hierarchy keep views apart.
-			lv.count(size)
-			rc.add(entry{l: lv.l})
+			rc.count(v.lv[i:i+1], size)
 		case kindBudget:
-			n, err = lv.l.(*Budget).wait(ctx, t, size, c, rc, v.switchCh)
+			n, err = lv.l.(*Budget).wait(ctx, t, size, c, rc, v.path)
 		case kindOther:
+			if rc.bound {
+				return size, errors.ErrUnsupported
+			}
 			err = lv.l.Wait(ctx, size)
 			if err == nil || isCanceled(ctx, err) {
-				rc.add(entry{l: lv.l})
+				rc.add(entry{l: lv.l, src: lv})
 			}
 		default:
-			n, err = waitOn(ctx, v.lv[i:i+1], t, size, c, rc)
+			n, err = waitOnParent(ctx, v.lv[i:i+1], t, size, c, rc, v.path)
 		}
 		if err != nil {
 			if isCanceled(ctx, err) && n < size {
@@ -561,6 +622,7 @@ func (v *levels) waitOthers(ctx context.Context, t *waitTimer, size int64, c cut
 // charged before it take their charge back. A Counter's view counts once
 // every other level accepts.
 func (v *levels) tryWait(size, now int64, rc *receipt) error {
+	rc.useBuffer(v.buffers)
 	if err := v.check(size, now); err != nil {
 		return err
 	}
@@ -578,7 +640,7 @@ func (v *levels) tryWait(size, now int64, rc *receipt) error {
 				err = lv.l.(*Budget).tryWait(size, now, rc)
 			case kindOther:
 				if err = lv.l.TryWait(size); err == nil {
-					rc.add(entry{l: lv.l})
+					rc.add(entry{l: lv.l, src: lv})
 				}
 			default:
 				err = tryOn(v.lv[i:i+1], size, now, rc)
@@ -596,10 +658,9 @@ func (v *levels) tryWait(size, now int64, rc *receipt) error {
 		}
 	}
 	if view >= 0 {
-		v.lv[view].count(size)
-		rc.add(entry{l: v.lv[view].l})
+		rc.count(v.lv[view:view+1], size)
 	}
-	rc.count(v.views, size)
+	v.count(size, rc)
 	return nil
 }
 
@@ -678,7 +739,7 @@ type levelWait struct {
 // Up to eight levels fit without allocating.
 type waitSet struct {
 	fixed [8]levelWait
-	extra []levelWait
+	extra overflow[levelWait]
 	n     int
 }
 
@@ -692,7 +753,7 @@ func (w *waitSet) add(wait, now int64, g *generation) {
 	if w.n < len(w.fixed) {
 		w.fixed[w.n] = lw
 	} else {
-		w.extra = append(w.extra, lw)
+		w.extra.append(lw)
 	}
 	w.n++
 }
@@ -713,14 +774,14 @@ func (w *waitSet) at(i int) *levelWait {
 	if i < len(w.fixed) {
 		return &w.fixed[i]
 	}
-	return &w.extra[i-len(w.fixed)]
+	return &w.extra.items[i-len(w.fixed)]
 }
 
 // sleep waits on t until every level in w allows the bytes. It sleeps until
 // the level that ends last, which covers the others; if Disable on that
 // level ends its wait, the others still apply. It returns ctx.Err() if ctx
 // ends the wait first, and errSwitched if switchCh closes first.
-func (w *waitSet) sleep(ctx context.Context, t *waitTimer, switchCh <-chan struct{}) error {
+func (w *waitSet) sleep(ctx context.Context, t *waitTimer, path *changeSignal) error {
 	var done <-chan struct{}
 	if w.n > 0 {
 		done = ctx.Done()
@@ -737,7 +798,7 @@ func (w *waitSet) sleep(ctx context.Context, t *waitTimer, switchCh <-chan struc
 		if wait <= coalesceWaitNs {
 			return nil
 		}
-		switch t.sleep(wait, lw.gen, done, switchCh) {
+		switch t.sleepOn(wait, lw.gen.stops(), done, path.channel()) {
 		case canceled:
 			return ctx.Err()
 		case switched:

@@ -74,7 +74,8 @@ type Group struct {
 	groupLinks
 	_ [(cacheLineSize - unsafe.Sizeof(groupLinks{})%cacheLineSize) % cacheLineSize]byte
 	groupSlots
-	_ [(cacheLineSize - unsafe.Sizeof(groupSlots{})%cacheLineSize) % cacheLineSize]byte
+	_      [(cacheLineSize - (unsafe.Sizeof(groupSlots{})+unsafe.Sizeof(atomic.Int64{}))%cacheLineSize) % cacheLineSize]byte
+	direct atomic.Int64 // slots acquired directly from this group
 }
 
 // groupLinks are the fields of a Group that its charges read.
@@ -99,6 +100,7 @@ type groupLinks struct {
 // Group, so that a Group dropped can be collected while its sum stays
 // counted in its parent's.
 type groupNode struct {
+	billing atomic.Pointer[Counter] // hook traffic, also before the first Traffic call
 	// up is the node of the parent, under cycleMu, which the sum is
 	// attached to; cleanup is set once the Group has a cleanup that
 	// detaches it when the Group is collected.
@@ -436,10 +438,21 @@ func (g *Group) trafficLocked() *Counter {
 	if c := g.traffic.Load(); c != nil {
 		return c
 	}
-	// The first Counter counts all that g's sum did.
-	c := &Counter{}
+	// The first Counter already holds hook traffic. Attach the open meters.
+	c := g.billingCounter()
 	g.setTrafficLocked(c, [2]int64{})
 	return c
+}
+
+// billingCounter selects a hook's refund account without taking the topology
+// lock or registering a Meter. Traffic attaches the node on first observation.
+func (g *Group) billingCounter() *Counter {
+	n := g.node()
+	if c := n.billing.Load(); c != nil {
+		return c
+	}
+	n.billing.CompareAndSwap(nil, &Counter{})
+	return n.billing.Load()
 }
 
 // setTrafficLocked attaches g's node to c with base its totals as c's
@@ -448,6 +461,7 @@ func (g *Group) setTrafficLocked(c *Counter, base [2]int64) {
 	n := g.node()
 	c.attach(n, base)
 	n.traffic = c
+	n.billing.Store(c)
 	g.traffic.Store(c)
 	g.orphanWhenDropped(n)
 }
@@ -497,7 +511,7 @@ func (c *Counter) countsWithin(n *groupNode) bool {
 
 // countsAbove reports whether c counts a Group at or above n. cycleMu must
 // be held.
-func (c *Counter) countsAbove(n *groupNode) bool {
+func (c *tally) countsAbove(n *groupNode) bool {
 	return c.anySource(func(s source) bool {
 		v, ok := s.(*groupNode)
 		return ok && n.within(v)
@@ -552,6 +566,12 @@ func (g *Group) Acquire() error {
 func (g *Group) AcquireContext(ctx context.Context) error {
 	var woke *Group // the Group that woke the caller, to wait at its front again
 	for {
+		if err := ctx.Err(); err != nil {
+			if woke != nil {
+				woke.wakeOne()
+			}
+			return err
+		}
 		a := g.acquire()
 		if a != nil && woke != nil && a != woke {
 			// Another level refused the caller, so the slot that woke it
@@ -559,7 +579,7 @@ func (g *Group) AcquireContext(ctx context.Context) error {
 			woke.wakeOne()
 		}
 		if a == nil {
-			return nil
+			return g.checkAcquired(ctx)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -571,7 +591,7 @@ func (g *Group) AcquireContext(ctx context.Context) error {
 		if b := g.acquire(); b != a {
 			q.leave(w)
 			if b == nil {
-				return nil
+				return g.checkAcquired(ctx)
 			}
 			continue
 		}
@@ -583,6 +603,14 @@ func (g *Group) AcquireContext(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+}
+
+func (g *Group) checkAcquired(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		g.Release()
+		return err
+	}
+	return nil
 }
 
 // acquire takes a slot in g and each of its ancestors, or none, and returns
@@ -598,6 +626,7 @@ func (g *Group) acquire() *Group {
 			return a
 		}
 	}
+	g.direct.Add(1)
 	return nil
 }
 
@@ -624,8 +653,14 @@ func (g *Group) take() bool {
 // keeps g's count above zero whatever else runs.
 func (g *Group) Release() {
 	defer leaveTree(g.enterTree())
-	if g.conns.Load() < 1 {
-		panic("byterate: Group.Release without Acquire")
+	for {
+		n := g.direct.Load()
+		if n == 0 {
+			panic("byterate: Group.Release without Acquire")
+		}
+		if g.direct.CompareAndSwap(n, n-1) {
+			break
+		}
 	}
 	for a := g; a != nil; a = a.parent.Load() {
 		a.give()
@@ -769,7 +804,7 @@ func (g *Group) Writes() Reserver {
 // the context's, leaving c open for the caller to close; it returns
 // ErrNilConn for a nil c.
 func (g *Group) Open(c net.Conn, opts ...Option) (*Conn, error) {
-	if c == nil {
+	if nilValue(c) {
 		return nil, ErrNilConn
 	}
 	o := mergeOptions(opts)
@@ -779,7 +814,7 @@ func (g *Group) Open(c net.Conn, opts ...Option) (*Conn, error) {
 // OpenPacketConn is Open for a net.PacketConn, wrapped as NewPacketConn
 // does.
 func (g *Group) OpenPacketConn(c net.PacketConn, opts ...Option) (*PacketConn, error) {
-	if c == nil {
+	if nilValue(c) {
 		return nil, ErrNilConn
 	}
 	o := mergeOptions(opts)
@@ -788,7 +823,7 @@ func (g *Group) OpenPacketConn(c net.PacketConn, opts ...Option) (*PacketConn, e
 
 // OpenStream is Open for an io.ReadWriteCloser, wrapped as NewStream does.
 func (g *Group) OpenStream(rwc io.ReadWriteCloser, opts ...Option) (*Stream, error) {
-	if rwc == nil {
+	if nilValue(rwc) {
 		return nil, ErrNilConn
 	}
 	o := mergeOptions(opts)
@@ -893,10 +928,10 @@ func (g *Group) build() *groupLevels {
 		c.own[0] = append(c.own[0], r)
 		c.own[1] = append(c.own[1], w)
 	}
-	// The ancestors' sums add up g's.
-	sum := &g.node().sum
-	c.read.add(sum.reads())
-	c.write.add(sum.writes())
+	c.read.groups, c.write.groups = c.chain, c.chain
+	c.write.write = true
+	c.read.prepareBuffers()
+	c.write.prepareBuffers()
 	g.cache.Store(c)
 	return c
 }

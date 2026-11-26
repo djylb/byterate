@@ -18,7 +18,8 @@ import (
 // the work is proportional to the waiters.
 type pauseGate struct {
 	stopper
-	notes atomic.Pointer[noteSet] // made by the first notify
+	change *changeSignal           // set on budget gates, nil on notification-only gates
+	notes  atomic.Pointer[noteSet] // made by the first notify
 }
 
 // noteSet holds the notify shards of a pauseGate. A gate makes a set of one
@@ -51,11 +52,15 @@ var openNotes = &noteSet{}
 
 // gate returns b's current pauseGate, making one if it has none.
 func (b *Budget) gate() *pauseGate {
-	if g := b.pause.Load(); g != nil {
-		return g
+	for {
+		if g := b.pause.Load(); g != nil {
+			return g
+		}
+		g := &pauseGate{change: newChangeSignal()}
+		if b.pause.CompareAndSwap(nil, g) {
+			return g
+		}
 	}
-	b.pause.CompareAndSwap(nil, &pauseGate{})
-	return b.pause.Load()
 }
 
 // wakePaused opens b's pauseGate, if it has one, waking the charges that
@@ -72,22 +77,27 @@ func (b *Budget) wakePaused() {
 // paused returns b's gate when the step that applies has Pause, and nil
 // otherwise, also when b refuses the bytes, which the caller then finds.
 func (b *Budget) paused() *pauseGate {
-	if !b.stepSet().pause {
+	for {
+		if !b.stepSet().pause {
+			return nil
+		}
+		g := b.gate()
+		if b.expiryPassedNow() {
+			return nil
+		}
+		set := b.stepSet()
+		used := b.per().used.Load()
+		if set.hasStop && used >= set.stopAt {
+			return nil
+		}
+		if _, s := set.at(used); s != nil && s.Pause {
+			if b.reclaim() {
+				continue
+			}
+			return g
+		}
 		return nil
 	}
-	g := b.gate()
-	if b.expiredLocked() {
-		return nil
-	}
-	set := b.stepSet()
-	used := b.per().used.Load()
-	if used >= set.stopAt {
-		return nil
-	}
-	if _, s := set.at(used); s != nil && s.Pause {
-		return g
-	}
-	return nil
 }
 
 // awaitResume waits until gate g opens, ctx is done or switchCh closes. It
@@ -95,11 +105,11 @@ func (b *Budget) paused() *pauseGate {
 // error: for the probe of a wrapper's TryRead and NotifyReadable, a
 // pausedError that wraps it and carries g, for the NotifyReadable to
 // register on.
-func awaitResume(ctx context.Context, t *waitTimer, g *pauseGate, switchCh <-chan struct{}) error {
-	switch t.sleepOn(maxI64, &g.stopper, ctx.Done(), switchCh) {
+func awaitResume(ctx context.Context, t *waitTimer, g *pauseGate, switchCh *changeSignal) error {
+	switch t.sleepOn(maxI64, &g.stopper, ctx.Done(), switchCh.channel()) {
 	case canceled:
-		if ctx == probeCtx {
-			return &pausedError{gate: g, err: ctx.Err()}
+		if _, cached := ctx.(*readGrant); ctx == probeCtx || cached {
+			return &pausedError{gate: g, path: switchCh, err: ctx.Err()}
 		}
 		return ctx.Err()
 	case switched:
@@ -114,6 +124,7 @@ func awaitResume(ctx context.Context, t *waitTimer, g *pauseGate, switchCh <-cha
 // that the probe would wait on.
 type pausedError struct {
 	gate *pauseGate
+	path *changeSignal
 	err  error
 }
 
@@ -122,6 +133,9 @@ func (e *pausedError) Unwrap() error { return e.err }
 
 // open wakes g's waiters: it closes its channels and calls its notifies.
 func (g *pauseGate) open() {
+	if g.change != nil {
+		g.change.close()
+	}
 	g.closeStop()
 	var woken []*pendingNotify
 	for set := g.notes.Swap(openNotes); set != nil && set != openNotes; set = set.prev {

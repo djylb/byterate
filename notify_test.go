@@ -334,7 +334,7 @@ func TestNotifyLimiterWithoutProbe(t *testing.T) {
 	ready := make(chan struct{})
 	n.NotifyReadable(func() { close(ready) })
 	<-ready
-	if m, err := n.TryRead(buf); m != 4 || err != nil {
+	if m, err := n.TryRead(buf); m != 1 || err != nil {
 		t.Fatalf("TryRead after the notification = %d, %v", m, err)
 	}
 }

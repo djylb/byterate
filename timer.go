@@ -4,6 +4,7 @@ import (
 	"math/rand/v2"
 	"sync/atomic"
 	"time"
+	"weak"
 )
 
 const (
@@ -125,13 +126,114 @@ func (w *waitTimer) sleep(waitNs int64, g *generation, done, switchCh <-chan str
 	return w.sleepOn(waitNs, g.stops(), done, switchCh)
 }
 
+// Each configuration owns its signal. A path through two configurations
+// caches a joint signal so even very deep waits select on one channel.
+type changeSignal struct {
+	done  chan struct{}
+	notes atomic.Pointer[pauseGate]
+	links atomic.Pointer[[]changeLink]
+}
+type changeLink struct {
+	other    *changeSignal // for a child cached on the outer configuration
+	child    *changeSignal
+	observer weak.Pointer[changeSignal] // inner configurations do not retain callers
+}
+
+var closedLinks = new([]changeLink)
+
+func newChangeSignal() *changeSignal { return &changeSignal{done: make(chan struct{})} }
+func (s *changeSignal) channel() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.done
+}
+func (s *changeSignal) changed() bool { return s != nil && signaled(s.done) }
+
+func (l changeLink) target() *changeSignal {
+	if l.child != nil {
+		return l.child
+	}
+	return l.observer.Value()
+}
+
+func (s *changeSignal) close() {
+	links := s.links.Swap(closedLinks)
+	if links == closedLinks {
+		return
+	}
+	close(s.done)
+	if gate := s.notes.Load(); gate != nil {
+		gate.open()
+	}
+	if links != nil {
+		for _, l := range *links {
+			if t := l.target(); t != nil {
+				t.close()
+			}
+		}
+	}
+}
+
+// link removes expired subscriptions when publishing a new cache entry.
+func (s *changeSignal) link(old *[]changeLink, l changeLink) bool {
+	var next []changeLink
+	if old != nil {
+		next = make([]changeLink, 0, len(*old)+1)
+		for _, v := range *old {
+			if t := v.target(); t != nil && !t.changed() {
+				next = append(next, v)
+			}
+		}
+	}
+	next = append(next, l)
+	return s.links.CompareAndSwap(old, &next)
+}
+func (s *changeSignal) with(other *changeSignal) *changeSignal {
+	if other == nil || s == other {
+		return s
+	}
+	if s == nil {
+		return other
+	}
+	for {
+		old := s.links.Load()
+		if old == closedLinks {
+			return s
+		}
+		if old != nil {
+			for _, l := range *old {
+				if l.other == other {
+					return l.child
+				}
+			}
+		}
+		child := newChangeSignal()
+		// Subscribe before publishing, so every reader of the cached
+		// signal sees all subsequent changes of either configuration.
+		for {
+			watchers := other.links.Load()
+			if watchers == closedLinks {
+				return other
+			}
+			if other.link(watchers, changeLink{observer: weak.Make(child)}) {
+				break
+			}
+		}
+		if s.link(old, changeLink{other: other, child: child}) {
+			return child
+		}
+		child.close()
+	}
+}
+
 // sleepOn is sleep with the channels of g, nil for none, which stopped
 // says closed.
-func (w *waitTimer) sleepOn(waitNs int64, g *stopper, done, switchCh <-chan struct{}) sleepResult {
+func (w *waitTimer) sleepOn(waitNs int64, g *stopper, done <-chan struct{}, change <-chan struct{}) sleepResult {
 	if waitNs <= 0 {
 		return slept
 	}
-	if done == nil && switchCh == nil && (g == nil || waitNs <= shortWaitNs) {
+	if done == nil && change == nil && (g == nil || waitNs <= shortWaitNs) {
 		time.Sleep(time.Duration(waitNs))
 		return slept
 	}
@@ -143,7 +245,7 @@ func (w *waitTimer) sleepOn(waitNs int64, g *stopper, done, switchCh <-chan stru
 	if signaled(done) {
 		return canceled
 	}
-	if signaled(switchCh) {
+	if signaled(change) {
 		return switched
 	}
 	stopCh := g.waitCh(w.key())
@@ -160,7 +262,7 @@ func (w *waitTimer) sleepOn(waitNs int64, g *stopper, done, switchCh <-chan stru
 		return stopped
 	case <-done:
 		return canceled
-	case <-switchCh:
+	case <-change:
 		return switched
 	}
 }

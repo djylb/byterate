@@ -483,24 +483,49 @@ func TestZeroValueDisableRacesFirstCharge(t *testing.T) {
 	}
 }
 
+// pairedTrials reuses two workers across stress iterations. Both functions
+// are assigned before their shared start signal. Each run waits for both.
+func pairedTrials() (run func(a, b func()), stop func()) {
+	type job struct {
+		start <-chan struct{}
+		work  func()
+	}
+	jobs := make(chan job)
+	done := make(chan struct{}, 2)
+	var workers sync.WaitGroup
+	for range 2 {
+		workers.Go(func() {
+			for j := range jobs {
+				<-j.start
+				j.work()
+				done <- struct{}{}
+			}
+		})
+	}
+	run = func(a, b func()) {
+		start := make(chan struct{})
+		jobs <- job{start, a}
+		jobs <- job{start, b}
+		close(start)
+		<-done
+		<-done
+	}
+	stop = func() {
+		close(jobs)
+		workers.Wait()
+	}
+	return run, stop
+}
+
 // Enable on an enabled zero value racing with its first charge must keep the
 // generation that charge made, and with it the charge's debt.
 func TestZeroValueEnableRacesFirstCharge(t *testing.T) {
+	run, stop := pairedTrials()
+	defer stop()
 	for range 50000 {
 		var r Rate
 		r.SetLimit(1000)
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		wg.Go(func() {
-			<-start
-			r.reserve(12000) // 10s of debt past the 2000 B burst
-		})
-		wg.Go(func() {
-			<-start
-			r.Enable()
-		})
-		close(start)
-		wg.Wait()
+		run(func() { r.reserve(12000) }, r.Enable) // 10s of debt past the 2000 B burst
 		if wait := r.reserve(1); wait < int64(9*time.Second) {
 			t.Fatalf("Enable racing with the first charge dropped its debt: wait %v", time.Duration(wait))
 		}

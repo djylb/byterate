@@ -134,7 +134,7 @@ var differentialScenarios = []struct {
 		bud.Reset()
 		r.logf("reset used=%d step=%d", bud.Used(), bud.Step())
 		l, err := bud.Lease(4000)
-		r.logf("lease %d %s used=%d", l.Bytes, errStr(err), bud.Used())
+		r.logf("lease %d %s used=%d", l.Bytes(), errStr(err), bud.Used())
 		bud.Settle(l, 1000)
 		r.logf("settle used=%d", bud.Used())
 		bud.SetSteps(Step{After: 500, Stop: true})

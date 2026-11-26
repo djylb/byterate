@@ -159,7 +159,8 @@ func (c *fakeClock) advance(d time.Duration) {
 
 // A Counter samples on the Clock it is given.
 func TestCounterClock(t *testing.T) {
-	clk := &fakeClock{now: time.Unix(1000, 0)}
+	// The elapsed interval crosses the last time representable as Unix nanoseconds.
+	clk := &fakeClock{now: time.Unix(0, maxI64-int64(time.Second)/2)}
 	var c Counter
 	c.SetClock(clk)
 	c.Sample()

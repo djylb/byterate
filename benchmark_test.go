@@ -1,10 +1,10 @@
 package byterate
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -261,28 +261,34 @@ func BenchmarkGroupOpenWrite(b *testing.B) {
 	})
 }
 
-// sinkConn takes every grant that a wrapper's ReadFrom hands it at once,
-// as sendfile of a cached file nearly does.
-type sinkConn struct{ nopNetConn }
-
-func (*sinkConn) ReadFrom(r io.Reader) (int64, error) {
-	lr := r.(*io.LimitedReader)
-	n := lr.N
-	lr.N = 0
-	return n, nil
-}
-
-// BenchmarkConnReadFrom measures what a wrapper adds to each grant of a
-// zero-copy io.Copy, 64 grants per ReadFrom.
+// BenchmarkConnReadFrom copies a file through the same trusted file sink
+// and bounded grants as an application.
 func BenchmarkConnReadFrom(b *testing.B) {
-	rf := any(NewConn(&sinkConn{}, WithLimiter(NewRate(benchLimit)))).(io.ReaderFrom)
-	src := &io.LimitedReader{R: zeroCopyFile{bytes.NewReader(nil)}}
-	b.ReportAllocs()
-	for b.Loop() {
-		src.N = 64 * copyChunk
-		_, _ = rf.ReadFrom(src)
+	const size = 4 * copyChunk
+	src, err := os.CreateTemp(b.TempDir(), "source")
+	if err != nil {
+		b.Fatal(err)
 	}
-	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(64*b.N), "ns/grant")
+	defer func() { _ = src.Close() }()
+	if err = src.Truncate(size); err != nil {
+		b.Fatal(err)
+	}
+	dst, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	w := NewWriter(dst, WithLimiter(NewRate(0)))
+	defer func() { _ = w.Close() }()
+	b.ReportAllocs()
+	b.SetBytes(size)
+	for b.Loop() {
+		if _, err = src.Seek(0, io.SeekStart); err != nil {
+			b.Fatal(err)
+		}
+		if n, e := w.ReadFrom(src); e != nil || n != size {
+			b.Fatal(n, e)
+		}
+	}
 }
 
 // BenchmarkTryWait admits datagrams without waiting, through a Rate alone

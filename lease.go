@@ -1,7 +1,7 @@
 package byterate
 
 import (
-	"errors"
+	"cmp"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -13,9 +13,17 @@ import (
 // it did not use. A Lease belongs to the period it was taken in: once a
 // Reset or SetUsed ends that period, Return and Settle change nothing.
 type Lease struct {
-	// Bytes is the number of bytes the lease allows.
-	Bytes int64
+	bytes int64
+	state *leaseState
 	per   *budgetPeriod
+}
+
+// Bytes returns the original grant.
+func (l Lease) Bytes() int64 { return l.bytes }
+
+type leaseState struct {
+	owner     *Budget
+	remaining atomic.Int64
 }
 
 // The wrappers lease about half of what a Budget has left, within these
@@ -32,7 +40,7 @@ const (
 // refuses with ErrBudgetExhausted once b is stopped or expired, and with
 // ErrWouldWait while the step that applies has a Limit, whose bytes must be
 // charged to b as a Limiter instead. A nil b leases all n; an n <= 0 leases
-// nothing.
+// nothing. A full int64 ledger refuses further leases with ErrBudgetExhausted.
 //
 // Leased bytes count as used from the moment they are leased, so that the
 // holders of leases together never take the usage past a Stop. Before it
@@ -48,460 +56,326 @@ const (
 // unused. Reset, SetUsed, SetSteps, SetExpiry and the expiry itself take
 // those leases back at once; a Lease taken here stays with its holder.
 func (b *Budget) Lease(n int64) (Lease, error) {
-	if b.expired() {
-		return Lease{}, ErrBudgetExhausted
-	}
 	if b == nil || n <= 0 {
-		return b.leaseLocked(n, nil)
+		if b.expired() {
+			return Lease{}, ErrBudgetExhausted
+		}
+		return Lease{bytes: max(n, 0)}, nil
 	}
-	b.lessees.mu.Lock()
-	l, err := b.leaseLocked(n, nil)
-	b.lessees.mu.Unlock()
-	if err == nil {
-		b.report()
+	for {
+		e, c := b.expiry.Load(), b.clock.Load()
+		set, p := b.stepSet(), b.per()
+		if expiryPassed(e, c) {
+			if b.nAfterExpiry.Load() != 0 {
+				b.runAfterExpiry()
+			}
+			return Lease{}, ErrBudgetExhausted
+		}
+		l, err := b.leaseBytes(n, set, p, nil)
+		if b.expiry.Load() != e || b.clock.Load() != c || b.stepSet() != set || b.per() != p {
+			if err == nil {
+				p.sub(l.bytes)
+			}
+			continue
+		}
+		if err == nil {
+			p.confirm(l.bytes)
+			l.state = &leaseState{owner: b}
+			l.state.remaining.Store(l.bytes)
+			b.report()
+		}
+		return l, err
 	}
-	return l, err
 }
 
-// leaseLocked is Lease without the check of the expiry, which reads the
-// Clock, and without the OnStep report. Refused,
-// it takes back the unused bytes of the wrappers' leases other than self
-// and tries once more. b.lessees.mu must be held.
-func (b *Budget) leaseLocked(n int64, self *budgetLease) (Lease, error) {
-	if n <= 0 {
-		return Lease{}, nil
-	}
-	if b == nil {
-		return Lease{Bytes: n}, nil
-	}
-	set := b.stepSet()
-	p := b.per()
+// leaseBytes atomically reserves idle credit in the specified configuration.
+func (b *Budget) leaseBytes(n int64, set *budgetSteps, p *budgetPeriod, self *leaseCredit) (Lease, error) {
 	reclaimed := false
 	for {
 		used := p.used.Load()
+		index, step := set.at(used)
 		var err error
 		if used >= set.stopAt {
 			err = ErrBudgetExhausted
-		} else if _, s := set.at(used); s != nil && (s.Limit != nil || s.Pause) {
+		} else if step != nil && (step.Limit != nil || step.Pause) {
 			err = ErrWouldWait
 		}
 		if err != nil {
 			if !reclaimed {
 				reclaimed = true
-				if b.reclaimLocked(p, self) > 0 {
+				if b.reclaimIn(p, self) {
 					continue
 				}
 			}
 			return Lease{}, err
 		}
-		take := min(n, set.stopAt-used, set.nextAfter(used)-used)
-		if p.used.CompareAndSwap(used, used+take) {
-			return Lease{Bytes: take, per: p}, nil
+		take := min(n, set.stopAt-used, set.nextAfterIndex(index)-used)
+		if p.used.CompareAndSwap(used, addSat(used, take)) {
+			return Lease{bytes: take, per: p}, nil
 		}
 	}
 }
 
-// nextAfter returns the After of the first step past used, or maxI64.
-func (set *budgetSteps) nextAfter(used int64) int64 {
-	for i := range set.steps {
-		if a := set.steps[i].After; a > used {
-			return a
-		}
+// nextAfterIndex gives the upper boundary of the step selected by at.
+func (set *budgetSteps) nextAfterIndex(index int) int64 {
+	if index+1 < len(set.steps) {
+		return set.steps[index+1].After
 	}
 	return maxI64
 }
 
-// Return gives back n unused bytes of l to b's usage, at most l.Bytes,
-// unless a Reset or SetUsed since ended the period l was taken in.
+// Return gives back up to n bytes of the outstanding lease. Copies of a
+// Lease share the same balance. Only the issuing Budget can accept it.
 func (b *Budget) Return(l Lease, n int64) {
-	if b == nil || n <= 0 || l.per == nil {
+	if l.state == nil || l.state.owner != b || n <= 0 {
 		return
 	}
-	l.per.sub(min(n, l.Bytes))
+	for {
+		rem := l.state.remaining.Load()
+		if rem <= 0 {
+			return
+		}
+		back := min(rem, n)
+		if l.state.remaining.CompareAndSwap(rem, rem-back) {
+			l.per.sub(back)
+			l.per.confirm(-back)
+			return
+		}
+	}
 }
 
-// Settle ends l after used of its bytes were transferred, giving back the
-// rest as Return does. A used beyond l.Bytes, such as the overshoot of
-// concurrent transfers that shared the lease, is added to the usage of l's
-// period.
+// Settle closes the lease once, keeping used bytes in its original period.
+// Bytes previously returned reduce the outstanding balance. Usage beyond that
+// balance is charged to the original period, saturating at MaxInt64.
 func (b *Budget) Settle(l Lease, used int64) {
-	if b == nil || l.per == nil {
+	if l.state == nil || l.state.owner != b {
+		return
+	}
+	rem := l.state.remaining.Swap(-1)
+	if rem < 0 {
 		return
 	}
 	used = max(used, 0)
-	if used > l.Bytes {
-		l.per.add(used - l.Bytes)
-		return
+	l.per.confirm(used - rem)
+	if used > rem {
+		l.per.add(used - rem)
+	} else {
+		l.per.sub(rem - used)
 	}
-	b.Return(l, l.Bytes-used)
 }
 
-// budgetLease is what a wrapper's direction holds of one Budget. Every byte
-// the direction counted up to end is accounted for in the Budget: leased
-// ahead, or charged once it passed. The bytes from the count to end are
-// leased in per and unused; bytes counted past end, by I/O that a change
-// overtook, are charged by the next lease or settlement.
-type budgetLease struct {
-	b   *Budget
-	set *leaseSet    // the direction's leases, whose end follows this one's
-	end atomic.Int64 // written under b.lessees.mu
-	// Under b.lessees.mu: the period of the unused bytes, nil for none,
-	// and whether the Budget is charged as a Limiter instead, while a
-	// step's Limit applies, which leaves end out of use.
-	per     *budgetPeriod
-	charged bool
-	// Under b.lessees.mu, while per is nil: the period that the bytes up
-	// to end were last charged in, nil for none, for unreserve to give
-	// bytes counted ahead and not sent back to.
-	last *budgetPeriod
+// A credit belongs to one configuration and one period. Negative left
+// permanently closes the account to new admissions. Outstanding I/O keeps
+// the old pointer through settlement.
+type leaseCredit struct {
+	b           *Budget
+	per         *budgetPeriod
+	steps       *budgetSteps
+	expiry      *budgetExpiry
+	customClock bool
+	left        atomic.Int64
+}
+type leaseCredits []*leaseCredit
+
+func (b *Budget) newCredit() *leaseCredit {
+	return &leaseCredit{b: b, per: b.per(), steps: b.stepSet(), expiry: b.expiry.Load(), customClock: b.clock.Load() != nil}
 }
 
-// total returns the count of the direction's bytes, as leases see it.
-func (l *budgetLease) total() int64 { return l.set.side.total.Load() }
-
-// settled records that l's lease left its period, and was settled up to
-// end in p, if not nil: a nil p charged nothing, which keeps the period
-// of the last charge. b.lessees.mu must be held.
-func (l *budgetLease) settled(p *budgetPeriod) {
-	if p != nil {
-		l.last = p
+func (c *leaseCredit) revoke() {
+	if left := c.left.Swap(-1); left > 0 {
+		c.per.sub(left)
 	}
-	l.per = nil
 }
 
-// lessees are the budgetLeases of a Budget's wrappers, for Used and
-// Remaining to leave out their unused bytes and for changes of the Budget
-// to take them back.
+// Refill may race revocation. Only an open account can accept the bytes.
+func (c *leaseCredit) refill(want, need int64) error {
+	for {
+		left := c.left.Load()
+		if left < 0 {
+			return errRecheck
+		}
+		if left >= want {
+			return nil
+		}
+		if c.expiry != nil {
+			if c.customClock {
+				return ErrWouldWait
+			}
+			if nowNs() >= c.expiry.at {
+				return ErrBudgetExhausted
+			}
+		}
+		room := subSat(c.steps.stopAt, c.per.used.Load())
+		size := max(want-left, min(max(room/2, minLease), maxLease))
+		l, err := c.b.leaseBytes(size, c.steps, c.per, c)
+		if err != nil {
+			if left >= need {
+				return nil
+			}
+			return err
+		}
+		if !c.left.CompareAndSwap(left, left+l.bytes) {
+			c.per.sub(l.bytes)
+		}
+	}
+}
+
 type lessees struct {
-	mu sync.Mutex
-	m  map[*budgetLease]struct{}
-	n  atomic.Int64
+	mu     sync.Mutex                 // registration and configuration only
+	m      map[*leaseSet]*leaseCredit // nil credit while charging the step limiter
+	active atomic.Pointer[leaseCredits]
+	n      atomic.Int64
 }
 
-// usedExact returns the usage less what the wrappers' leases hold unused,
-// plus what they passed beyond them and is not charged yet.
-func (b *Budget) usedExact() int64 {
-	for {
-		if n, ok := b.usedIn(b.per()); ok {
-			return n
+func (ls *lessees) publish() {
+	credits := make(leaseCredits, 0, len(ls.m))
+	for _, c := range ls.m {
+		if c != nil {
+			credits = append(credits, c)
 		}
 	}
+	ls.active.Store(&credits)
+	ls.n.Store(int64(len(ls.m)))
 }
 
-// usedIn is usedExact in period p, and false once p is not b's period.
-func (b *Budget) usedIn(p *budgetPeriod) (int64, bool) {
-	if b.lessees.n.Load() == 0 {
-		return p.used.Load(), b.cur.Load() == p
-	}
-	b.lessees.mu.Lock()
-	defer b.lessees.mu.Unlock()
-	if b.cur.Load() != p {
-		return 0, false
-	}
-	n := p.used.Load()
-	for l := range b.lessees.m {
-		if !l.charged && (l.per == p || l.per == nil) {
-			n -= l.end.Load() - l.total()
-		}
-	}
-	return max(n, 0), true
-}
-
-// reclaimLocked takes back the unused bytes of the leases of p other than
-// self and returns how many. b.lessees.mu must be held.
-func (b *Budget) reclaimLocked(p *budgetPeriod, self *budgetLease) int64 {
-	var got int64
-	for l := range b.lessees.m {
-		if l == self || l.charged || l.per != p {
-			continue
-		}
-		if u := l.cut(); u > 0 {
-			p.sub(u)
-			got += u
-		}
-	}
-	return got
-}
-
-// cut lowers l's end to its direction's count, and returns the unused bytes
-// it took. A write counts its bytes before it checks the end once more, so
-// cut looks at the count again after lowering the end: if it moved, a write
-// may have checked the old end, and cut keeps what that write counted. A
-// read counts after it passed, so one in progress can still pass the new
-// end by what it reads. b.lessees.mu must be held.
-func (l *budgetLease) cut() int64 {
-	e := l.end.Load()
-	for {
-		t := l.total()
-		if t >= e {
-			l.end.Store(e)
-			return 0
-		}
-		l.end.Store(t)
-		l.set.lower(t)
-		if l.total() == t {
-			return e - t
-		}
-	}
-}
-
-// reclaim takes back the unused bytes of the wrappers' leases and reports
-// whether there were any, for a charge that b would refuse otherwise.
-func (b *Budget) reclaim() bool {
-	if b.lessees.n.Load() == 0 {
+func (b *Budget) reclaimIn(p *budgetPeriod, self *leaseCredit) bool {
+	credits := b.lessees.active.Load()
+	if credits == nil {
 		return false
 	}
-	b.lessees.mu.Lock()
-	defer b.lessees.mu.Unlock()
-	return b.reclaimLocked(b.per(), nil) > 0
-}
-
-// revokeLocked takes back the wrappers' leases, so that their next I/O
-// leases again under what b is now, and makes the directions that charge b
-// as a Limiter look again whether they may lease. b.lessees.mu must be
-// held.
-func (b *Budget) revokeLocked() {
-	for l := range b.lessees.m {
-		if !l.charged {
-			if u := l.cut(); l.per != nil && u > 0 {
-				l.per.sub(u)
-			}
-			l.settled(l.per)
-			// The next I/O leases again, under what b is now.
-			l.set.lower(min(l.end.Load(), l.total()))
+	reclaimed := false
+	for _, c := range *credits {
+		if c == self || c.per != p {
+			continue
 		}
-		l.set.recheck.Store(true)
+		for {
+			n := c.left.Load()
+			if n <= 0 {
+				break
+			}
+			if c.left.CompareAndSwap(n, 0) {
+				p.sub(n)
+				reclaimed = true
+				break
+			}
+		}
+	}
+	return reclaimed
+}
+func (b *Budget) reclaim() bool { return b.reclaimIn(b.per(), nil) }
+
+func (b *Budget) revokeLocked() {
+	for s, old := range b.lessees.m {
+		if old != nil {
+			old.revoke()
+			c := b.newCredit()
+			b.lessees.m[s] = c
+			for {
+				list := s.credits.Load()
+				next := slices.Clone(*list)
+				next[slices.Index(next, old)] = c
+				if s.credits.CompareAndSwap(list, &next) {
+					break
+				}
+			}
+		}
+		s.recheck.Store(true)
+	}
+	if len(b.lessees.m) > 0 {
+		b.lessees.publish()
 	}
 }
 
-// revoke is revokeLocked under b.lessees.mu.
 func (b *Budget) revoke() {
 	b.lessees.mu.Lock()
 	defer b.lessees.mu.Unlock()
 	b.revokeLocked()
 }
 
-// settleLocked gives back what l holds unused and charges what its
-// direction passed beyond it, in b's period. b.lessees.mu must be held.
-func (l *budgetLease) settleLocked() {
-	t, e := l.total(), l.end.Load()
-	p := l.per
-	switch {
-	case p != nil && e > t:
-		p.sub(e - t)
-	case e < t:
-		p = l.b.per()
-		p.add(t - e)
-	}
-	l.end.Store(t)
-	l.settled(p)
-}
-
-// leaseSet is a direction's leases, of each of its Budgets.
+// A direction publishes all its credit accounts together. Only configuration
+// changes acquire the registration locks, in budget address order.
 type leaseSet struct {
-	side *meterSide // the direction's count, and the end of its leases
-	ls   []*budgetLease
-	mu   sync.Mutex
-	// recheck is set when a Budget that the direction charges as a
-	// Limiter changes, for the direction to lease from it again.
+	credits atomic.Pointer[leaseCredits]
+	mu      sync.Mutex
+	budgets []*Budget
+	reports []*Budget
 	recheck atomic.Bool
-	closed  bool // under mu: the wrapper is done, and leases no more
+	closed  bool
 }
 
-// set makes bs the Budgets that lease to the direction, and charged those
-// that it charges as Limiters, keeping the leases of those it already had
-// and settling the others.
 func (s *leaseSet) set(bs, charged []*Budget) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return // a change that a read or write applies after Close
+	if !s.closed {
+		s.setLocked(bs, charged)
 	}
-	s.setLocked(bs, charged)
 }
 
-// close settles s's leases for good, once its wrapper is done.
+func (s *leaseSet) setLocked(bs, charged []*Budget) {
+	if len(s.budgets)+len(bs)+len(charged) == 0 {
+		return
+	}
+	all := slices.Concat(s.budgets, bs, charged)
+	slices.SortFunc(all, func(a, b *Budget) int { return cmp.Compare(addrOf(a), addrOf(b)) })
+	all = slices.Compact(all)
+	for _, b := range all {
+		b.lessees.mu.Lock()
+	}
+	s.budgets = s.budgets[:0]
+	credits := make(leaseCredits, 0, len(bs))
+	for _, b := range all {
+		ls := &b.lessees
+		old, found := ls.m[s]
+		leased := slices.Contains(bs, b)
+		keep := leased || slices.Contains(charged, b)
+		if old != nil && !leased {
+			old.revoke()
+			if b.onStep.Load() != nil {
+				s.reports = append(s.reports, b)
+			}
+		}
+		if keep {
+			if ls.m == nil {
+				ls.m = make(map[*leaseSet]*leaseCredit)
+			}
+			var c *leaseCredit
+			if leased {
+				c = old
+				if c == nil {
+					c = b.newCredit()
+				}
+				credits = append(credits, c)
+			}
+			ls.m[s] = c
+			s.budgets = append(s.budgets, b)
+			if !found || c != old {
+				ls.publish()
+			}
+		} else {
+			delete(ls.m, s)
+			ls.publish()
+		}
+	}
+	s.credits.Store(&credits)
+	for _, b := range all {
+		b.lessees.mu.Unlock()
+	}
+}
+
+func (s *leaseSet) dispatch(ns *stepNotices) {
+	s.mu.Lock()
+	reports := s.reports
+	s.reports = nil
+	s.mu.Unlock()
+	for _, b := range reports {
+		b.reportTo(ns)
+	}
+}
+
 func (s *leaseSet) close() {
+	defer s.dispatch(nil)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.setLocked(nil, nil)
 	s.closed = true
-}
-
-// setLocked is set. s.mu must be held.
-func (s *leaseSet) setLocked(bs, charged []*Budget) {
-	keep := make([]*budgetLease, 0, len(bs)+len(charged))
-	for i, b := range append(slices.Clip(bs), charged...) {
-		var found *budgetLease
-		for _, l := range s.ls {
-			if l.b == b {
-				found = l
-			}
-		}
-		if containsLease(keep, found) {
-			continue
-		}
-		b.lessees.mu.Lock()
-		if found == nil {
-			found = &budgetLease{b: b, set: s}
-			found.end.Store(found.total())
-			if b.lessees.m == nil {
-				b.lessees.m = make(map[*budgetLease]struct{})
-			}
-			b.lessees.m[found] = struct{}{}
-			b.lessees.n.Store(int64(len(b.lessees.m)))
-		}
-		switch c := i >= len(bs); {
-		case c && !found.charged:
-			found.settleLocked()
-		case !c && found.charged:
-			// What passed while b was charged as a Limiter is charged.
-			found.end.Store(found.total())
-			found.last = nil
-		}
-		found.charged = i >= len(bs)
-		b.lessees.mu.Unlock()
-		keep = append(keep, found)
-	}
-	for _, l := range s.ls {
-		if !containsLease(keep, l) {
-			l.release()
-		}
-	}
-	s.ls = keep
-	s.recompute()
-}
-
-func containsLease(ls []*budgetLease, l *budgetLease) bool {
-	return slices.Contains(ls, l)
-}
-
-// release settles l and stops counting it as a lessee.
-func (l *budgetLease) release() {
-	b := l.b
-	b.lessees.mu.Lock()
-	if !l.charged {
-		l.settleLocked()
-	}
-	delete(b.lessees.m, l)
-	b.lessees.n.Store(int64(len(b.lessees.m)))
-	b.lessees.mu.Unlock()
-	// The bytes the lease passed may have taken the usage to a step.
-	b.report()
-}
-
-// lower lowers the end of s's leases to at most e, for a lease that a
-// Budget took back.
-func (s *leaseSet) lower(e int64) {
-	for {
-		cur := s.side.end.Load()
-		if cur <= e || s.side.end.CompareAndSwap(cur, e) {
-			return
-		}
-	}
-}
-
-// recompute sets the end of s's leases from them. A Budget that lowers a
-// lease's end meanwhile lowers s's after it, and recompute looks again
-// after storing, so that the end it stores never stays above a lease's.
-// s.mu must be held.
-func (s *leaseSet) recompute() {
-	for {
-		end := s.minEnd()
-		s.side.end.Store(end)
-		if s.minEnd() >= end {
-			return
-		}
-	}
-}
-
-// minEnd returns the least end of s's leases, maxI64 for none. s.mu must
-// be held.
-func (s *leaseSet) minEnd() int64 {
-	end := maxI64
-	for _, l := range s.ls {
-		if !l.charged {
-			end = min(end, l.end.Load())
-		}
-	}
-	return end
-}
-
-// refill leases more from each Budget whose leases cover fewer than want
-// bytes past the count, and returns once they cover at least need. On a
-// refusal before that it returns the Budget and its error.
-func (s *leaseSet) refill(want, need int64) (*Budget, error) {
-	var reports []*Budget
-	defer func() {
-		// The bytes that passed on the leases used up may have taken the
-		// usage to a step. OnStep runs under no lock.
-		for _, b := range reports {
-			b.report()
-		}
-	}()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	defer s.recompute()
-	for _, l := range s.ls {
-		if l.charged {
-			continue
-		}
-		for {
-			t := l.total()
-			credit := l.end.Load() - t
-			if credit >= want {
-				break
-			}
-			err := l.extend(t, want-credit)
-			if !slices.Contains(reports, l.b) {
-				reports = append(reports, l.b)
-			}
-			if err != nil {
-				if credit >= need {
-					break // what is left serves this I/O
-				}
-				return l.b, err
-			}
-		}
-	}
-	return nil, nil //nolint:nilnil // no Budget refused: the leases cover need
-}
-
-// extend leases at least short more bytes, as far as the Budget has them,
-// at the count t. A Budget whose
-// expiry only its Clock can tell refuses with ErrWouldWait, so that it is
-// charged, and its expiry checked, at every read and write.
-func (l *budgetLease) extend(t, short int64) error {
-	b := l.b
-	expired := b.expired()
-	b.lessees.mu.Lock()
-	defer b.lessees.mu.Unlock()
-	if !expired && b.clock.Load() != nil && b.expiry.Load() != nil {
-		return ErrWouldWait
-	}
-	var (
-		got Lease
-		err = ErrBudgetExhausted
-	)
-	if !expired {
-		left := subSat(b.stepSet().stopAt, b.per().used.Load())
-		size := max(short, min(max(left/2, minLease), maxLease))
-		got, err = b.leaseLocked(size, l)
-	}
-	if err == nil {
-		l.per = got.per
-		l.end.Add(got.Bytes)
-		return nil
-	}
-	if errors.Is(err, ErrBudgetExhausted) {
-		// The bytes passed beyond the leases count all the same.
-		if e := l.end.Load(); e < t {
-			b.per().add(t - e)
-			l.end.Store(t)
-			if l.per == nil {
-				l.last = b.per()
-			}
-		}
-	}
-	return err
 }

@@ -4,7 +4,10 @@
 // VerifyTestMain fails a whole test binary with them. Where the runtime has
 // the goroutineleak profile, the report adds it: it marks the goroutines
 // blocked forever on something no running goroutine can reach. It depends on
-// the standard library only.
+// the standard library only. This directory in the byterate module is the
+// source for distributing the helper and its conformance tests together.
+// Standalone modules can copy it to avoid a test dependency. Check the
+// entire copy with git diff --no-index against the source directory.
 package leakcheck
 
 import (

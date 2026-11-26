@@ -276,6 +276,19 @@ func (t *tally) attach(s source, tot [2]int64) {
 	}
 }
 
+func (t *tally) containsMeter(m *Meter) bool {
+	if t.nsrc.Load() == 0 {
+		return false
+	}
+	sh := t.lock(m)
+	defer sh.mu.Unlock()
+	if sh.one.src == m {
+		return true
+	}
+	_, ok := sh.m[m]
+	return ok
+}
+
 // detach ends an attach of s, and with the last one stops adding its bytes
 // beyond tot, its totals now, keeping those it counted until then.
 func (t *tally) detach(s source, tot [2]int64) {

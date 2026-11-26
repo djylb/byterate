@@ -26,13 +26,11 @@ func TestConnMeterCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := bytes.Repeat([]byte{1}, 3*copyChunk+5)
-	if n, err := c.ReadFrom(zeroCopyFile{bytes.NewReader(data)}); n != int64(len(data)) || err != nil {
+	if n, err := c.ReadFrom(bytes.NewReader(data)); n != int64(len(data)) || err != nil {
 		t.Fatalf("ReadFrom = %d, %v", n, err)
 	}
-	for _, ch := range inner.chunks {
-		if ch > copyChunk {
-			t.Fatalf("chunk of %d B, more than %d between checks", ch, copyChunk)
-		}
+	if len(inner.chunks) != 0 {
+		t.Fatal("custom sink received an unwrapped source")
 	}
 	want := int64(700 + len(data))
 	if r, w := c.Meter().Total(); r != 300 || w != want {
@@ -442,20 +440,20 @@ func TestBudgetLeaseAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lease(5000): %v", err)
 	}
-	if l.Bytes != 1000 {
-		t.Fatalf("Lease(5000) = %d; want 1000 up to the first step", l.Bytes)
+	if l.Bytes() != 1000 {
+		t.Fatalf("Lease(5000) = %d; want 1000 up to the first step", l.Bytes())
 	}
 	b.Settle(l, 400)
 	if b.Used() != 400 {
 		t.Fatalf("Used() after Settle(400) = %d", b.Used())
 	}
 	l, _ = b.Lease(10_000)
-	if l.Bytes != 600 {
-		t.Fatalf("Lease = %d, want the 600 B to the step", l.Bytes)
+	if l.Bytes() != 600 {
+		t.Fatalf("Lease = %d, want the 600 B to the step", l.Bytes())
 	}
 	l, _ = b.Lease(10_000)
-	if l.Bytes != 2000 {
-		t.Fatalf("Lease = %d, want the 2000 B of the step", l.Bytes)
+	if l.Bytes() != 2000 {
+		t.Fatalf("Lease = %d, want the 2000 B of the step", l.Bytes())
 	}
 	if _, err := b.Lease(1); !errors.Is(err, ErrWouldWait) {
 		t.Fatalf("Lease in a step with a Limit = %v, want ErrWouldWait", err)
@@ -475,8 +473,8 @@ func TestBudgetLeaseAPI(t *testing.T) {
 	}
 	if l, err := (*Budget)(nil).Lease(7); err != nil {
 		t.Fatalf("nil Budget Lease: %v", err)
-	} else if l.Bytes != 7 {
-		t.Fatalf("nil Budget Lease = %d", l.Bytes)
+	} else if l.Bytes() != 7 {
+		t.Fatalf("nil Budget Lease = %d", l.Bytes())
 	}
 }
 

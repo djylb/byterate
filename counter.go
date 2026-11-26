@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Counter adds up the bytes read and written by a transfer, for accounting
@@ -22,9 +23,9 @@ import (
 // All methods are safe for concurrent use and on a nil *Counter. A Counter
 // must not be copied after first use.
 type Counter struct {
-	clock atomic.Pointer[clockBox] // SetClock's, nil for the monotonic clock
-	tally                          // Adds, and the Meters and Groups attached
-	meter window                   // over the totals
+	clock atomic.Pointer[sampleClock] // SetClock's, nil for the monotonic clock
+	tally                             // Adds, and the Meters and Groups attached
+	meter window                      // over the totals
 
 	mu      sync.Mutex // serializes Load, Swap, Restore and Set
 	swapped [2]int64   // totals at the last Swap
@@ -206,7 +207,8 @@ func (c *Counter) Sample() {
 
 // SetClock makes c read the time of its throughput samples from clk, such
 // as a fake clock in a test; nil goes back to the monotonic clock. Set it
-// before the first sample.
+// before the first sample. A simulated clock without monotonic readings
+// should advance monotonically within the sampling period.
 func (c *Counter) SetClock(clk Clock) {
 	if c == nil {
 		return
@@ -215,13 +217,18 @@ func (c *Counter) SetClock(clk Clock) {
 		c.clock.Store(nil)
 		return
 	}
-	c.clock.Store(&clockBox{c: clk})
+	c.clock.Store(&sampleClock{clk, clk.Now()})
 }
 
-// now returns the time of c's clock in nanoseconds.
+type sampleClock struct {
+	clock  Clock
+	origin time.Time
+}
+
+// now returns elapsed nanoseconds in the sampling clock's domain.
 func (c *Counter) now() int64 {
 	if b := c.clock.Load(); b != nil {
-		return b.c.Now().UnixNano()
+		return int64(b.clock.Now().Sub(b.origin))
 	}
 	return nowNs()
 }
@@ -253,6 +260,8 @@ func (c *Counter) Attach(m *Meter) error {
 			return ErrCounterOverlap
 		}
 	}
+	m.accounts.Lock()
+	defer m.accounts.Unlock()
 	c.attach(m, m.totals())
 	return nil
 }
@@ -261,6 +270,8 @@ func (c *Counter) Attach(m *Meter) error {
 // to c, keeping those it added so far as if they had been counted by Add.
 func (c *Counter) Detach(m *Meter) {
 	if c != nil && m != nil {
+		m.accounts.Lock()
+		defer m.accounts.Unlock()
 		c.detach(m, m.totals())
 	}
 }

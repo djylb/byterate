@@ -30,6 +30,38 @@ type readNotifier interface {
 	NotifyReadable(f func()) (stop func() bool)
 }
 
+// A notification records the custom readiness checks that succeeded. Rates
+// and budgets are probed afresh, including a step or switch replaced since.
+type readGrant struct {
+	*waitGen
+	checks []readCheck
+}
+type readCheck struct {
+	lv   *level
+	n    int64
+	path *changeSignal
+}
+type recordReadChecks struct{}
+
+func (v *levels) customReady(ctx context.Context, lv *level, n int64) (int64, error) {
+	size, err := lv.l.Ready(ctx, n)
+	if grant, ok := ctx.(*readGrant); ok && errors.Is(err, context.Canceled) {
+		for _, check := range grant.checks {
+			if check.lv == lv && !check.path.changed() {
+				return min(n, check.n), nil
+			}
+		}
+	}
+	if err == nil {
+		if grant, ok := ctx.Value(recordReadChecks{}).(*readGrant); ok {
+			path := v.path
+
+			grant.checks = append(grant.checks, readCheck{lv, min(n, size), path})
+		}
+	}
+	return size, err
+}
+
 // probeCtx is an ended context, with which a Limiter's Ready reports at
 // once whether it would wait.
 var probeCtx = func() context.Context {
@@ -61,24 +93,37 @@ func (d *direction) probe(size int64, whole bool) (int64, *pauseGate, error) {
 		var n int64
 		var err error
 		if r := st.t.one[0].rate; r != nil {
-			if n, err = r.ready(probeCtx, &d.timer, size, whole, st.changed); errors.Is(err, errSwitched) {
+			if n, err = r.ready(probeCtx, &d.timer, size, whole, st.changed.channel()); errors.Is(err, errSwitched) {
 				continue
 			}
 		} else {
-			n, err = d.lim.ready(probeCtx, &d.timer, size, whole)
+			ctx := probeCtx
+			if grant := d.granted.Swap(nil); grant != nil {
+				ctx = grant
+			}
+			n, err = d.lim.ready(ctx, &d.timer, size, whole)
 		}
-		var pe *pausedError
 		switch {
 		case err == nil:
-			d.granted.Store(false)
 			return n, nil, nil
 		case !errors.Is(err, context.Canceled):
 			return 0, nil, err // a refusal, such as an exhausted Budget
-		case d.granted.Swap(false):
-			return size, nil, nil
-		case errors.As(err, &pe):
-			return 0, pe.gate, ErrWouldBlock
 		default:
+			if pe, ok := errors.AsType[*pausedError](err); ok {
+				if pe.path == nil || pe.path == st.changed {
+					return 0, pe.gate, ErrWouldBlock
+				}
+				path := pe.gate.change.with(pe.path)
+				gate := path.notes.Load()
+				if gate == nil {
+					path.notes.CompareAndSwap(nil, &pauseGate{})
+					gate = path.notes.Load()
+				}
+				if path.changed() {
+					continue
+				}
+				return 0, gate, ErrWouldBlock
+			}
 			return 0, nil, ErrWouldBlock
 		}
 	}
@@ -91,8 +136,14 @@ func (s *rateConn) tryRead(u readNotifier, b []byte) (int, error) {
 		return 0, ErrNilConn
 	}
 	d := &s.read
-	if st := d.load(); st == 0 || len(b) == 0 ||
-		st == dirLeased && d.side.end.Load()-d.side.total.Load() >= int64(len(b)) {
+	st, pinned := d.begin()
+	if pinned {
+		defer d.reg.leave()
+	}
+	if st&dirClosed != 0 {
+		return 0, net.ErrClosed
+	}
+	if st == 0 || len(b) == 0 {
 		n, err := u.TryRead(b)
 		d.count(int64(n))
 		return n, err
@@ -138,9 +189,8 @@ func (s *rateConn) notifyReadable(u readNotifier, f func()) (stop func() bool) {
 	if gate != nil {
 		n.advance()
 	} else {
-		n.state = notifyDebt
 		n.passed = make(chan struct{})
-		go n.wait()
+		n.startDebt()
 	}
 	return n.stop
 }
@@ -152,6 +202,7 @@ type pendingNotify struct {
 	f      func()
 	d      *direction
 	u      readNotifier
+	cancel context.CancelFunc
 	inner  func() bool   // u's stop, set before passed is closed
 	passed chan struct{} // closed once the call is passed on to u, made by the state that passes it
 	// Under mu: where the call is parked, the gate and its list and the
@@ -208,9 +259,8 @@ func (n *pendingNotify) advance() {
 		n.unparkGen()
 		n.passed = make(chan struct{})
 		if errors.Is(err, ErrWouldBlock) {
-			n.state = notifyDebt
+			n.startDebt()
 			n.mu.Unlock()
-			go n.wait()
 			return
 		}
 		n.state = notifyPassing
@@ -250,9 +300,18 @@ func (n *pendingNotify) unparkGen() {
 	}
 }
 
-// wait waits out the debt of the read limit and passes the call on.
-func (n *pendingNotify) wait() {
-	_, err := n.d.awaitRead(1, false)
+// startDebt gives the registration its own cancellable wait.
+func (n *pendingNotify) startDebt() {
+	n.state = notifyDebt
+	ctx, cancel := context.WithCancel(n.d.cancel.current())
+	n.cancel = cancel
+	go n.wait(ctx)
+}
+
+func (n *pendingNotify) wait(ctx context.Context) {
+	defer n.cancel()
+	grant := &readGrant{waitGen: closedGen}
+	_, err := n.d.lim.ready(context.WithValue(ctx, recordReadChecks{}, grant), &n.d.timer, 1, false)
 	n.mu.Lock()
 	if n.state == notifyStopped {
 		n.mu.Unlock()
@@ -260,8 +319,8 @@ func (n *pendingNotify) wait() {
 	}
 	n.state = notifyPassing
 	n.mu.Unlock()
-	if err == nil {
-		n.d.granted.Store(true)
+	if err == nil && len(grant.checks) > 0 {
+		n.d.granted.Store(grant)
 	}
 	n.pass(err)
 }
@@ -285,6 +344,9 @@ func (n *pendingNotify) pass(err error) {
 func (n *pendingNotify) stop() bool {
 	n.mu.Lock()
 	if n.state == notifyWaiting || n.state == notifyDebt {
+		if n.cancel != nil {
+			n.cancel()
+		}
 		n.state = notifyStopped
 		n.unparkGate()
 		n.unparkGen()

@@ -42,8 +42,21 @@ func (b *Budget) AfterExpiry(f func()) (stop func() bool) {
 
 // runAfterExpiry starts the funcs of AfterExpiry, if b's expiry has passed.
 func (b *Budget) runAfterExpiry() {
-	b.lessees.mu.Lock()
-	if len(b.afterExpiry) == 0 || !b.expiredLocked() {
+	if b.nAfterExpiry.Load() == 0 {
+		return
+	}
+	for {
+		e, c := b.expiry.Load(), b.clock.Load()
+		if !expiryPassed(e, c) {
+			return
+		}
+		b.lessees.mu.Lock()
+		if e == b.expiry.Load() && c == b.clock.Load() {
+			break
+		}
+		b.lessees.mu.Unlock()
+	}
+	if len(b.afterExpiry) == 0 {
 		b.lessees.mu.Unlock()
 		return
 	}

@@ -3,6 +3,7 @@ package byterate
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 )
 
@@ -70,7 +71,7 @@ func (o *reserveOn) wait(ctx context.Context, size int64, whole bool, rc *receip
 	case o.budget != nil:
 		c := cutNone
 		if !whole {
-			n, err := o.budget.ready(ctx, nil, size, nil)
+			n, err := o.budget.ready(ctx, nil, size, nil, rc.bound)
 			if err != nil {
 				return 0, err
 			}
@@ -102,8 +103,9 @@ func (o *reserveOn) credit(size, now int64) int64 {
 
 // tryWait charges size bytes at now if none of the limit's levels makes the
 // caller wait or refuses them, as levels.tryWait does.
-func (o *reserveOn) tryWait(size, now int64) error {
-	var rc receipt
+func (o *reserveOn) tryWait(size, now int64, optional bool) error {
+	rc := receipt{optional: optional}
+	defer rc.extra.release()
 	switch {
 	case o.rate != nil:
 		if !o.rate.tryTake(size, now, nil) {
@@ -134,27 +136,113 @@ func bounds(minN, maxN int64) (lo, hi int64, ok bool) {
 // grant is below minN, the rest as one whole charge. Every charge is
 // recorded, so an error takes all of them back.
 func (o *reserveOn) acquire(ctx context.Context, minN, maxN int64) (int64, error) {
+	var first, rest receipt
+	defer first.extra.release()
+	defer rest.extra.release()
+	return o.acquireInto(ctx, minN, maxN, &first, &rest, nil)
+}
+
+func (o *reserveOn) acquireInto(ctx context.Context, minN, maxN int64, first, rest *receipt, split *int64) (int64, error) {
 	lo, hi, ok := bounds(minN, maxN)
 	if !ok {
 		return 0, nil
 	}
-	var rc receipt
-	n, err := o.wait(ctx, hi, lo == hi, &rc)
+	n, err := o.wait(ctx, hi, lo == hi, first)
 	if err != nil {
-		rc.refund(n)
+		first.refund(n)
 		return 0, err
 	}
+	if split != nil {
+		*split = n
+	}
 	if n < lo {
-		m := rc.mark()
-		rest := lo - n
-		if _, err := o.wait(ctx, rest, true, &rc); err != nil {
-			rc.refundFrom(m, rest)
-			rc.refund(n)
+		more, err := o.wait(ctx, lo-n, true, rest)
+		if err != nil {
+			rest.refund(more)
+			first.refund(n)
 			return 0, err
 		}
-		n = lo
+		n += more
 	}
 	return n, nil
+}
+
+// Grant binds an advance charge to the accounts and periods that took it.
+// Copies share one settlement.
+type Grant struct{ state *grantState }
+type grantState struct {
+	first, rest receipt
+	split, size int64
+	done        atomic.Bool
+}
+
+// Reserve takes between minBytes and maxBytes as Acquire does. Settle the
+// returned grant once the actual transfer size is known. A group grant
+// retains the original ancestors' counters. A reservation against a custom Limiter
+// returns errors.ErrUnsupported since its Refund destination cannot be bound.
+// A fixed grant exceeding a Budget's int64 ledger returns ErrBudgetExhausted.
+func Reserve(ctx context.Context, l Limiter, minBytes, maxBytes int64) (Grant, error) {
+	var first, rest receipt
+	first.held, rest.held = true, true
+	first.bound, rest.bound = true, true
+	var split int64
+	o := reservationTarget(l)
+	n, err := o.acquireInto(ctx, minBytes, maxBytes, &first, &rest, &split)
+	if err != nil {
+		first.extra.release()
+		rest.extra.release()
+		return Grant{}, err
+	}
+	return Grant{&grantState{first: first, rest: rest, split: split, size: n}}, nil
+}
+
+func reservationTarget(l Limiter) reserveOn {
+	lv := classify(l)
+	switch lv.kind {
+	case kindNone:
+		return reserveOn{}
+	case kindRate:
+		return reserveOn{rate: lv.rate}
+	case kindBudget:
+		return reserveOn{budget: lv.l.(*Budget)}
+	case kindSwitch:
+		return reserveOn{one: lv.l.(*Switch).state().self[:]}
+	case kindHierarchy:
+		return reserveOn{v: lv.l.(*hierarchy).levels()}
+	default:
+		return reserveOn{one: []level{lv}}
+	}
+}
+
+// Bytes returns the number of bytes reserved.
+func (g Grant) Bytes() int64 {
+	if g.state == nil {
+		return 0
+	}
+	return g.state.size
+}
+
+// Settle keeps up to used bytes and refunds the unused tail to its original
+// targets. Repeated calls have no effect.
+func (g Grant) Settle(used int64) {
+	s := g.state
+	if s == nil || s.done.Swap(true) {
+		return
+	}
+	used = min(max(used, 0), s.size)
+	defer func() {
+		s.first.extra.release()
+		s.rest.extra.release()
+		s.first, s.rest = receipt{}, receipt{}
+	}()
+	s.rest.shrink(mark{}, s.rest.mark(), s.size-max(s.split, used))
+	s.first.shrink(mark{}, s.first.mark(), s.split-min(s.split, used))
+	if used > 0 {
+		s.first.commit(min(s.split, used))
+		s.rest.commit(max(used-s.split, 0))
+		s.first.reportTo(nil)
+		s.rest.reportTo(nil)
+	}
 }
 
 // tryAcquire is TryAcquire: it cuts maxN to what every level lets through
@@ -168,10 +256,10 @@ func (o *reserveOn) tryAcquire(minN, maxN int64) (int64, error) {
 	}
 	now := nowNs()
 	size := max(o.credit(hi, now), lo)
-	err := o.tryWait(size, now)
-	if errors.Is(err, ErrWouldWait) && size > lo {
+	err := o.tryWait(size, now, size > lo)
+	if size > lo && (errors.Is(err, ErrWouldWait) || errors.Is(err, ErrBudgetExhausted)) {
 		size = lo
-		err = o.tryWait(size, now)
+		err = o.tryWait(size, now, false)
 	}
 	if err != nil {
 		return 0, err
@@ -212,7 +300,10 @@ func (b *Budget) credit(size, now int64) int64 {
 		return size
 	}
 	size = min(size, b.Remaining())
-	if _, s := b.stepSet().at(b.Used()); s != nil && s.Limit != nil && size > 0 {
+	set, used := b.stepSet(), b.Used()
+	index, s := set.at(used)
+	size = min(size, set.nextAfterIndex(index)-used)
+	if s != nil && s.Limit != nil && size > 0 {
 		if s.t.fixed.lv != nil {
 			return s.t.fixed.credit(size, now)
 		}
@@ -269,7 +360,9 @@ func (b *Budget) Acquire(ctx context.Context, minBytes, maxBytes int64) (int64, 
 
 // TryAcquire takes between minBytes and maxBytes bytes from b and the Limit of the
 // step that applies, as many as they let through at once, or refuses them
-// as Acquire does, or returns ErrWouldWait.
+// as Acquire does, or returns ErrWouldWait. The optional bytes end at the
+// next step. A minimum that spans the boundary is one indivisible request
+// under the starting step, as in TryWait.
 func (b *Budget) TryAcquire(minBytes, maxBytes int64) (int64, error) {
 	if b == nil {
 		return (&reserveOn{}).tryAcquire(minBytes, maxBytes)

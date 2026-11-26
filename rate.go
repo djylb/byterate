@@ -35,13 +35,10 @@ type rateFields struct {
 	rate     atomic.Int64               // bytes/s, <=0 => unlimited
 	burst    atomic.Int64               // ns of traffic passed at once after an idle period, 0 for burstWindowNs
 	debtRate int64                      // protected by mu: the limit tat's debt is reckoned at, the last one above 0
-	mu       sync.Mutex                 // serializes Enable, Disable, SetLimit, Clone and refunds; charges take no lock
+	mu       sync.Mutex                 // serializes Enable, Disable, SetLimit, and Clone; charges take no lock
 	disabled atomic.Bool                // written under mu
 	fair     atomic.Bool                // SetFair
-	// sparse is the theoretical arrival time of the sparse lane (SetFair):
-	// the charges of sparse flows at the limit, with a burst of one
-	// quantum, which bounds what they pass ahead of the others.
-	sparse atomic.Int64
+
 }
 
 // NewRate returns a Rate limited to limitBps bytes per second with a full
@@ -52,7 +49,7 @@ func NewRate(limitBps int64) *Rate {
 	r := &Rate{rateFields: rateFields{debtRate: limitBps}}
 	r.rate.Store(limitBps)
 	if limitBps > 0 {
-		r.gen.Store(newGeneration(nowNs(), burstWindowNs)) // the full burst starts now
+		r.gen.Store(newGeneration(nowNs(), burstWindowNs, limitBps)) // the full burst starts now
 	}
 	return r
 }
@@ -63,7 +60,7 @@ func (r *Rate) generation(now int64) *generation {
 	if g := r.gen.Load(); g != nil {
 		return g
 	}
-	if g := newGeneration(now, r.burstNs()); r.gen.CompareAndSwap(nil, g) {
+	if g := newGeneration(now, r.burstNs(), 0); r.gen.CompareAndSwap(nil, g) {
 		return g
 	}
 	return r.gen.Load() // another charge's, or Enable's
@@ -85,7 +82,8 @@ func (r *Rate) Clone() *Rate {
 	c.burst.Store(r.burst.Load())
 	if g := r.gen.Load(); g != nil {
 		cg := &generation{}
-		cg.tat.Store(g.tat.Load())
+		cg.sparse.Store(g.sparse.Load())
+		cg.tat.init(g.tat.Load(), r.debtRate)
 		cg.total.Store(g.total.Load())
 		if r.disabled.Load() {
 			cg.closeStop()
@@ -109,57 +107,38 @@ func (r *Rate) SetLimit(limitBps int64) {
 	limitBps = max(limitBps, 0)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	from := r.debtRate
-	if limitBps == 0 || from == 0 || limitBps == from {
-		// Nothing to convert: a Rate that never had a limit has no debt,
-		// and none is charged while unlimited, so the debt stays reckoned
-		// at the last limit until there is one again.
-		r.rate.Store(limitBps)
-		if limitBps > 0 {
-			r.debtRate = limitBps
-		}
-		return
+	if limitBps > 0 && limitBps != r.debtRate {
+		g := r.generation(nowNs())
+		g.tat.convert(limitBps)
+		r.debtRate = limitBps
 	}
-	r.debtRate = limitBps
-	// Debt is kept as time, so it is converted to the new limit: debt at the
-	// old one would hold back a raised limit, or let a lowered one through
-	// early, and a refund converted at the new limit would not cancel the
-	// charge it refunds. Charges load tat before the limit and the
-	// conversion always changes tat, so a charge that read tat before it
-	// fails its CAS and retries. One that lands before it with the new
-	// limit has its cost converted too: raising shrinks the debt, so the
-	// limit is stored first and that charge is only undercharged; lowering
-	// grows it, so the limit is stored after.
-	g := r.gen.Load()
-	if limitBps > from {
-		r.rate.Store(limitBps)
-		g.convertDebt(from, limitBps)
-	} else {
-		g.convertDebt(from, limitBps)
-		r.rate.Store(limitBps)
-	}
+	r.rate.Store(limitBps)
 }
 
-// convertDebt converts the debt in g's tat from time at limit from to time
-// at limit to, and always changes tat. The Rate's mu must be held.
-func (g *generation) convertDebt(from, to int64) {
-	if g == nil {
-		return
-	}
+// convert publishes the timestamp and its denomination together. Only
+// setters serialize. Charges continue in the old unit until its final CAS.
+func (t *arrivalTime) convert(to int64) {
+	next := &debtUnit{rate: to}
+	old, prev := t.snapshot()
+	old.next.Store(next)
 	for {
-		prev := g.tat.Load()
 		now := nowNs()
-		next := prev
-		if prev > now {
-			next = addSat(now, mulDiv(subSat(prev, now), from, to))
+		at := prev
+		if prev > now && old.rate > 0 {
+			at = addSat(now, mulDiv(subSat(prev, now), old.rate, to))
 		}
-		next--
-		if next == prev {
-			next-- // the conversion left tat as it was
+		// Keep the rounding of SetLimit at nanosecond boundaries.
+		at = subSat(at, 1)
+		if at == prev {
+			at = subSat(at, 1)
 		}
-		if g.tat.CompareAndSwap(prev, next) {
+		next.at.Store(max(at, minI64+1))
+		if old.at.CompareAndSwap(prev, minI64) {
+			t.current.CompareAndSwap(old, next)
+			old.next.Store(nil)
 			return
 		}
+		prev = old.at.Load()
 	}
 }
 
@@ -193,12 +172,12 @@ func (r *Rate) Enable() {
 	if !r.disabled.Load() {
 		// Only a zero value's first generation may be missing; a charge
 		// that makes it at the same time keeps its own.
-		r.gen.CompareAndSwap(nil, newGeneration(nowNs(), r.burstNs()))
+		r.gen.CompareAndSwap(nil, newGeneration(nowNs(), r.burstNs(), r.debtRate))
 		return
 	}
 	// A charge that loaded the old generation lands there, where it no
 	// longer limits anyone, or sees the new one and charges it instead.
-	r.gen.Store(newGeneration(nowNs(), r.burstNs()))
+	r.gen.Store(newGeneration(nowNs(), r.burstNs(), r.debtRate))
 	r.disabled.Store(false)
 }
 
@@ -241,34 +220,26 @@ func (r *Rate) Refund(n int64) {
 	if r == nil || n <= 0 {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if g := r.gen.Load(); g != nil {
 		r.refund(g, n, !r.disabled.Load())
 	}
 }
 
-// refund takes size bytes off g's total and, with debt, off its debt. r.mu
-// must be held, which serializes it with Enable, Disable and SetLimit: the
-// caller's check that g is current and the conversion at debtRate then see
-// the same generation and limit as the tat they change. Charges still move
-// tat concurrently, hence the CAS.
+// refund always targets the charged generation. A concurrent conversion
+// invalidates the old unit's CAS, so a retry uses the new denomination.
 func (r *Rate) refund(g *generation, size int64, debt bool) {
-	now := nowNs()
 	g.total.Add(-size)
-	// While temporarily unlimited, old debt is still denominated at the
-	// last positive limit. Canceling an old write must remove that debt too.
-	rate := r.debtRate
-	if !debt || rate <= 0 {
+	if !debt {
 		return
 	}
-
-	refund := bytesToNsCeil(size, rate)
-	minTat := subSat(now, r.burstNs())
+	minTat := max(subSat(nowNs(), r.burstNs()), minI64+1)
 	for {
-		prev := g.tat.Load()
-		next := max(subSat(prev, refund), minTat)
-		if g.tat.CompareAndSwap(prev, next) {
+		unit, prev := g.tat.snapshot()
+		if unit.rate <= 0 {
+			return
+		}
+		next := max(subSat(prev, bytesToNsCeil(size, unit.rate)), minTat)
+		if unit.at.CompareAndSwap(prev, next) {
 			return
 		}
 	}
@@ -358,6 +329,9 @@ func (r *Rate) grant(ctx context.Context, t *waitTimer, size int64, whole bool, 
 //
 // A closed switchCh ends the wait with errSwitched.
 func (r *Rate) ready(ctx context.Context, t *waitTimer, size int64, whole bool, switchCh <-chan struct{}) (int64, error) {
+	if r == nil {
+		return size, nil
+	}
 	now := nowNs()
 	end, g, lane := r.debtEndFor(now, t)
 	if r.fair.Load() {
@@ -389,7 +363,12 @@ func (r *Rate) take(size, now int64, rc *receipt, f *waitTimer) (int64, *generat
 		rc.addRate(r, g, debt)
 	}
 	if wait > coalesceWaitNs && r.sparseFor(f, size, now) {
-		wait = min(wait, r.takeSparse(size, now))
+		if limit := r.rate.Load(); limit > 0 {
+			wait = min(wait, g.takeSparse(bytesToNsCeil(size, limit), now))
+			if rc != nil {
+				rc.at(rc.n - 1).laneRate = limit
+			}
+		}
 	}
 	r.notifyReserved(wait)
 	return wait, g
@@ -427,16 +406,11 @@ func (r *Rate) sparseFor(f *waitTimer, size, now int64) bool {
 
 // takeSparse charges size bytes to r's sparse lane at now and returns how
 // long the lane makes the caller wait.
-func (r *Rate) takeSparse(size, now int64) int64 {
-	limit := r.rate.Load()
-	if limit <= 0 {
-		return 0
-	}
-	cost := bytesToNsCeil(size, limit)
+func (g *generation) takeSparse(cost, now int64) int64 {
 	for {
-		prev := r.sparse.Load()
+		prev := g.sparse.Load()
 		next := addSat(max(laneTat(prev), subSat(now, quantumNs)), cost)
-		if r.sparse.CompareAndSwap(prev, next) {
+		if g.sparse.CompareAndSwap(prev, next) {
 			return max(subSat(next, now), 0)
 		}
 	}
@@ -453,9 +427,11 @@ func laneTat(v int64) int64 {
 
 // chargeSparse charges n bytes that a sparse flow received after a ready
 // on the sparse lane to that lane too, as its debt.
-func (r *Rate) chargeSparse(n, now int64) {
+func (r *Rate) chargeSparse(g *generation, n, now int64) {
 	if r.fair.Load() && n > 0 {
-		r.takeSparse(n, now)
+		if limit := r.rate.Load(); limit > 0 {
+			g.takeSparse(bytesToNsCeil(n, limit), now)
+		}
 	}
 }
 
@@ -468,7 +444,7 @@ func (r *Rate) debtEndFor(now int64, f *waitTimer) (int64, *generation, bool) {
 	if end == 0 || f == nil || !r.sparseFor(f, 1, now) {
 		return end, g, false
 	}
-	if lane := laneTat(r.sparse.Load()); subSat(lane, now) > coalesceWaitNs {
+	if lane := laneTat(g.sparse.Load()); subSat(lane, now) > coalesceWaitNs {
 		return min(end, lane), g, true
 	}
 	return 0, nil, true
@@ -488,7 +464,7 @@ func (r *Rate) wouldWait(size, now int64) bool {
 	if g := r.gen.Load(); g != nil {
 		tat = max(tat, g.tat.Load())
 	}
-	return subSat(addSat(tat, bytesToNsCeil(size, limit)), now) > coalesceWaitNs
+	return addSat(tat, bytesToNsCeil(size, limit)) > now
 }
 
 // tryTake charges size to r at now, recording the charge in rc unless rc is
@@ -664,60 +640,35 @@ func (r *Rate) reserveCore(size, now int64) (wait int64, g *generation, metered,
 // returns how long the caller must wait and whether it added debt.
 func (g *generation) charge(r *Rate, size, now int64) (int64, bool) {
 	g.total.Add(size)
-	rate := r.rate.Load()
-	if rate <= 0 {
-		return 0, false
-	}
-	cost := bytesToNsCeil(size, rate)
-	minTat := subSat(now, r.burstNs())
-	for {
-		prev := g.tat.Load()
-		// The limit again, after tat: see SetLimit.
-		if cur := r.rate.Load(); cur != rate {
-			if cur <= 0 {
-				return 0, false
-			}
-			rate, cost = cur, bytesToNsCeil(size, cur)
-		}
-		next := addSat(max(prev, minTat), cost)
-		if g.tat.CompareAndSwap(prev, next) {
-			return max(subSat(next, now), 0), true
-		}
-		// Retry at once with the same now: reading the clock again would
-		// widen the window in which other cores win the race.
-		if r.disabled.Load() {
-			return 0, false
-		}
-	}
+	wait, _, debt := g.addDebt(r, size, now, false)
+	return wait, debt
 }
 
-// tryCharge is charge for a charge that may not wait: it charges size
-// unless that would make the caller wait, and reports whether it charged and
-// whether it added debt.
-func (g *generation) tryCharge(r *Rate, size, now int64) (ok, debt bool) {
-	if rate := r.rate.Load(); rate > 0 {
-		cost := bytesToNsCeil(size, rate)
-		minTat := subSat(now, r.burstNs())
-		for !debt {
-			prev := g.tat.Load()
-			if cur := r.rate.Load(); cur != rate { // after tat: see SetLimit
-				if cur <= 0 {
-					break
-				}
-				rate, cost = cur, bytesToNsCeil(size, cur)
-			}
-			next := addSat(max(prev, minTat), cost)
-			if subSat(next, now) > coalesceWaitNs {
-				return false, false
-			}
-			debt = g.tat.CompareAndSwap(prev, next)
-			if !debt && r.disabled.Load() {
-				break
-			}
+// tryCharge records the bytes only if the same debt update can admit them now.
+func (g *generation) tryCharge(r *Rate, size, now int64) (bool, bool) {
+	_, ok, debt := g.addDebt(r, size, now, true)
+	if ok {
+		g.total.Add(size)
+	}
+	return ok, debt
+}
+
+func (g *generation) addDebt(r *Rate, size, now int64, immediate bool) (wait int64, ok, debt bool) {
+	minTat := subSat(now, r.burstNs())
+	for r.rate.Load() > 0 {
+		unit, prev := g.tat.snapshot()
+		if unit.rate <= 0 || r.disabled.Load() {
+			break
+		}
+		next := addSat(max(prev, minTat), bytesToNsCeil(size, unit.rate))
+		if immediate && next > now {
+			return 0, false, false
+		}
+		if unit.at.CompareAndSwap(prev, next) {
+			return max(subSat(next, now), 0), true, true
 		}
 	}
-	g.total.Add(size)
-	return true, debt
+	return 0, true, false
 }
 
 func (r *Rate) notifyReserved(wait int64) {

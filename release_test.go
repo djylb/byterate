@@ -216,6 +216,8 @@ func TestResetRaceLandsInOneGeneration(t *testing.T) {
 	for _, refunded := range []bool{false, true} {
 		t.Run(map[bool]string{false: "fresh", true: "refunded"}[refunded], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				run, stop := pairedTrials()
+				defer stop()
 				for range 20000 {
 					r := NewRate(1000)
 					if refunded {
@@ -223,21 +225,14 @@ func TestResetRaceLandsInOneGeneration(t *testing.T) {
 						r.Refund(1000) // tat back at the burst floor
 					}
 					var elapsed time.Duration
-					var wg sync.WaitGroup
-					start := make(chan struct{})
-					wg.Go(func() {
-						<-start
+					run(func() {
 						s := time.Now()
 						_ = r.Wait(bg, 5000) // 3s after the 2s burst
 						elapsed = time.Since(s)
-					})
-					wg.Go(func() {
-						<-start
+					}, func() {
 						r.Disable()
 						r.Enable()
 					})
-					close(start)
-					wg.Wait()
 					if inNew := genOf(r).tat.Load() > nowNs(); inNew && elapsed != 3*time.Second {
 						t.Fatalf("charge in the new generation waited %v, want 3s", elapsed)
 					}
@@ -264,18 +259,17 @@ func TestSaturatedDebtInBubble(t *testing.T) {
 	})
 }
 
-// TestConvertDebtAlwaysChangesTat lowers the limit of a Rate with 1 ns of
-// debt, which the conversion leaves at 1 ns: tat must still change, so that
-// a charge that loaded it before fails its CAS and retries at the new limit.
-func TestConvertDebtAlwaysChangesTat(t *testing.T) {
+// A conversion invalidates a pending CAS calculated at the old rate.
+func TestConvertDebtRetiresUnit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := NewRate(1000)
 		g := genOf(r)
-		before := nowNs() + 1
-		g.tat.Store(before)
-		r.SetLimit(400) // 1 ns at 1000 B/s is 2 ns at 400 B/s, less the 1 ns step
-		if g.tat.Load() == before {
-			t.Fatal("SetLimit left tat unchanged")
+		at := nowNs() + 1
+		old := g.tat.current.Load()
+		old.at.Store(at)
+		r.SetLimit(900)
+		if g.tat.Load() == at || old.at.CompareAndSwap(at, at+1) {
+			t.Fatal("stale debt unit")
 		}
 	})
 }

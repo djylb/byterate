@@ -1,19 +1,70 @@
 package byterate
 
+import "sync/atomic"
+
+// Overflow buffers stay in their slots. A concurrent operation borrows
+// another slot, growing the list only at a new peak of simultaneous use.
+type bufferSlot[T any] struct {
+	next  *bufferSlot[T]
+	busy  atomic.Bool
+	items []T
+}
+type bufferList[T any] struct{ head atomic.Pointer[bufferSlot[T]] }
+
+func (l *bufferList[T]) prepare(n int) {
+	l.head.Store(&bufferSlot[T]{items: make([]T, 0, n)})
+}
+func (l *bufferList[T]) take() *bufferSlot[T] {
+	for {
+		head := l.head.Load()
+		for s := head; s != nil; s = s.next {
+			if !s.busy.Load() && s.busy.CompareAndSwap(false, true) {
+				return s
+			}
+		}
+		s := &bufferSlot[T]{next: head}
+		s.busy.Store(true)
+		if l.head.CompareAndSwap(head, s) {
+			return s
+		}
+	}
+}
+
+type overflow[T any] struct {
+	slot  *bufferList[T]
+	buf   *bufferSlot[T]
+	items []T
+}
+
+func (o *overflow[T]) append(v T) {
+	if o.buf == nil && o.slot != nil {
+		o.buf = o.slot.take()
+		o.items = o.buf.items[:0]
+	}
+	o.items = append(o.items, v)
+}
+func (o *overflow[T]) release() {
+	if o.buf != nil {
+		clear(o.items[:cap(o.items)])
+		o.buf.items = o.items[:0]
+		o.buf.busy.Store(false)
+	}
+	*o = overflow[T]{}
+}
+
 // entry records one charge of a receipt: what took it and what a refund
 // must check first. Its type tells a Rate's charge from a Budget's and from
 // that of any other Limiter, which takes a plain Refund.
 type entry struct {
-	l    Limiter       // the Rate, Budget, Counter view or other Limiter charged
-	gen  *generation   // a Rate's generation charged, which an Enable since voids
-	step *budgetStep   // a Budget's step whose Limit took the charge, if any
-	per  *budgetPeriod // a Budget's period charged, which a Reset since ends
+	src *level        // identity for a possibly uncomparable custom Limiter
+	l   Limiter       // the Rate, Budget, Counter view or other Limiter charged
+	gen *generation   // a Rate's generation charged, which an Enable since voids
+	id  uint64        // position of this budget admission in its period's history
+	per *budgetPeriod // a Budget's period charged, which a Reset since ends
 	// A Rate's charge: 1 if it added debt rather than only being metered.
-	aux uint64
-}
-
-func budgetEntry(b *Budget, s *budgetStep, p *budgetPeriod) entry {
-	return entry{l: b, step: s, per: p}
+	held     bool // budget usage or counter traffic awaiting completion
+	aux      uint64
+	laneRate int64
 }
 
 // receipt records the charges of one transfer, of the same size on every
@@ -23,12 +74,21 @@ func budgetEntry(b *Budget, s *budgetStep, p *budgetPeriod) entry {
 // transfer, kept as their slice so that they take no entries.
 type receipt struct {
 	fixed [8]entry
-	extra []entry
+	extra overflow[entry]
 	n     int
 	views []level
 	// held marks a write's grant, charged before the bytes pass: its
 	// Budgets leave OnStep until settle tells them what passed.
 	held bool
+	// optional marks a TryAcquire attempt above its indivisible minimum.
+	optional bool
+	bound    bool // Reserve requires an identifiable refund account at every level
+}
+
+func (rc *receipt) useBuffer(buffers *hierarchyBuffers) {
+	if rc != nil && buffers != nil && rc.extra.slot == nil && len(rc.extra.items) == 0 {
+		rc.extra.slot = &buffers.entries
+	}
 }
 
 // mark is a point in a receipt to take back charges to.
@@ -47,7 +107,7 @@ func (rc *receipt) mark() mark {
 // reset empties rc for the next transfer, keeping extra's memory.
 func (rc *receipt) reset() {
 	rc.n = 0
-	rc.extra = rc.extra[:0]
+	rc.extra.items = rc.extra.items[:0]
 	rc.views = nil
 }
 
@@ -58,7 +118,11 @@ func (rc *receipt) add(e entry) { *rc.next() = e }
 // only metered, in place, as every charge of a Rate makes one.
 func (rc *receipt) addRate(r *Rate, g *generation, debt bool) {
 	e := rc.next()
-	e.l, e.gen, e.step, e.per, e.aux = r, g, nil, nil, 0
+	e.src = nil
+	e.held = false
+	e.id = 0
+	e.laneRate = 0
+	e.l, e.gen, e.per, e.aux = r, g, nil, 0
 	if debt {
 		e.aux = 1
 	}
@@ -70,15 +134,15 @@ func (rc *receipt) next() *entry {
 	if rc.n <= len(rc.fixed) {
 		return &rc.fixed[rc.n-1]
 	}
-	rc.extra = append(rc.extra, entry{})
-	return &rc.extra[len(rc.extra)-1]
+	rc.extra.append(entry{})
+	return &rc.extra.items[len(rc.extra.items)-1]
 }
 
 func (rc *receipt) at(i int) *entry {
 	if i < len(rc.fixed) {
 		return &rc.fixed[i]
 	}
-	return &rc.extra[i-len(rc.fixed)]
+	return &rc.extra.items[i-len(rc.fixed)]
 }
 
 // count counts n bytes on views and records them.
@@ -122,12 +186,14 @@ func (rc *receipt) refundFrom(m mark, size int64) {
 			}
 		}
 	}
-	if rc.held {
-		rc.reportFrom(m)
+	for i := m.n; i < rc.n; i++ {
+		if e := rc.at(i); e.id != 0 {
+			e.per.used.complete(e.id, nil, mark{})
+		}
 	}
 	rc.n = m.n
-	if len(rc.extra) > 0 {
-		rc.extra = rc.extra[:max(m.n-len(rc.fixed), 0)]
+	if len(rc.extra.items) > 0 {
+		rc.extra.items = rc.extra.items[:max(m.n-len(rc.fixed), 0)]
 	}
 	if !m.views {
 		rc.views = nil
@@ -136,20 +202,30 @@ func (rc *receipt) refundFrom(m mark, size int64) {
 
 // settle settles a held grant of size bytes of which m passed: it refunds
 // the rest and reports to OnStep the steps that the passed bytes reached.
-func (rc *receipt) settle(size, m int64) {
-	if m < size {
-		rc.refund(size - m)
-		return
+func (rc *receipt) settle(size, m int64, ns *stepNotices) {
+	rc.shrink(mark{}, rc.mark(), size-m)
+	if m > 0 {
+		rc.commit(m)
+		rc.reportTo(ns)
 	}
-	rc.reportFrom(mark{})
 }
 
-// reportFrom reports the steps that the usage of the Budgets charged since
-// m reached, for a held grant.
-func (rc *receipt) reportFrom(m mark) {
-	for i := m.n; i < rc.n; i++ {
+// commit publishes only the bytes that actually passed.
+func (rc *receipt) commit(n int64) {
+	for i := range rc.n {
+		e := rc.at(i)
+		if !e.held {
+			continue
+		}
+		e.per.confirm(n)
+	}
+}
+
+// reportTo records the notifications due for the settled grant.
+func (rc *receipt) reportTo(ns *stepNotices) {
+	for i := range rc.n {
 		if b, ok := rc.at(i).l.(*Budget); ok {
-			b.report()
+			b.reportTo(ns)
 		}
 	}
 }
@@ -174,19 +250,23 @@ func (rc *receipt) shrink(from, to mark, by int64) {
 func (e *entry) refund(size int64) {
 	switch l := e.l.(type) {
 	case *Rate:
-		l.mu.Lock()
-		defer l.mu.Unlock()
 		// An Enable that retired the generation cleared the charge; while
 		// disabled, only its total counts.
 		if l.gen.Load() == e.gen {
+			if e.laneRate > 0 {
+				cost := bytesToNsCeil(size, e.laneRate)
+				for {
+					prev := e.gen.sparse.Load()
+					if e.gen.sparse.CompareAndSwap(prev, subSat(prev, cost)) {
+						break
+					}
+				}
+			}
 			l.refund(e.gen, size, e.aux != 0 && !l.disabled.Load())
 		}
 	case *Budget:
 		// The step's Limit is refunded by the entries after this one.
-		e.per.sub(size)
-		if e.step != nil {
-			e.step.unowe(size)
-		}
+		e.per.used.undo(e.id, size, !e.held)
 	default:
 		l.Refund(size)
 	}

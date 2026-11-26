@@ -245,14 +245,6 @@ func (w *waitCancel) init() { w.gen.Store(&waitGen{}) }
 // current returns the generation a new wait uses.
 func (w *waitCancel) current() *waitGen { return w.gen.Load() }
 
-// setDeadline sets the time at which the current generation ends; a zero t
-// means never.
-func (w *waitCancel) setDeadline(t time.Time) {
-	if g := w.setDeadlineLocked(t); g != nil {
-		g.endNotes()
-	}
-}
-
 // setDeadlineLocked is setDeadline under w's locks, returning the
 // generation it ended, if any.
 func (w *waitCancel) setDeadlineLocked(t time.Time) *waitGen {

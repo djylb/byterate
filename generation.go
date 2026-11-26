@@ -17,13 +17,46 @@ import (
 // every charge, the second written by every charge.
 type generation struct {
 	generationRead
-	_   [(cacheLineSize - unsafe.Sizeof(generationRead{})%cacheLineSize) % cacheLineSize]byte
-	tat atomic.Int64 // theoretical arrival time (ns since epoch), can be negative
-	// total is the bytes charged, net of refunds: the line is written by
-	// every charge anyway, so it costs a charge nothing more.
-	total atomic.Int64
-	_     [(cacheLineSize - unsafe.Sizeof([2]atomic.Int64{})%cacheLineSize) % cacheLineSize]byte
+	_ [(cacheLineSize - unsafe.Sizeof(generationRead{})%cacheLineSize) % cacheLineSize]byte
+	generationWrite
+	_ [(cacheLineSize - unsafe.Sizeof(generationWrite{})%cacheLineSize) % cacheLineSize]byte
 }
+type generationWrite struct {
+	tat    arrivalTime
+	total  atomic.Int64
+	sparse atomic.Int64
+}
+
+// Each unit has its own timestamp, so an obsolete charge or refund CAS
+// cannot modify a timestamp that a limit change converted to another unit.
+type debtUnit struct {
+	at   atomic.Int64
+	rate int64
+	next atomic.Pointer[debtUnit]
+}
+type arrivalTime struct {
+	current atomic.Pointer[debtUnit]
+	first   debtUnit
+}
+
+func (t *arrivalTime) init(n, rate int64) {
+	t.first.rate = rate
+	t.first.at.Store(max(n, minI64+1))
+	t.current.Store(&t.first)
+}
+func (t *arrivalTime) snapshot() (*debtUnit, int64) {
+	for {
+		u := t.current.Load()
+		n := u.at.Load()
+		if n != minI64 {
+			return u, n
+		}
+		// The converter published its successor before retiring the old
+		// timestamp. Any operation may complete the handoff.
+		t.current.CompareAndSwap(u, u.next.Load())
+	}
+}
+func (t *arrivalTime) Load() int64 { _, n := t.snapshot(); return n }
 
 // generationRead are the fields of a generation that every charge reads.
 type generationRead struct {
@@ -84,9 +117,9 @@ var (
 )
 
 // newGeneration returns a generation with a full burst at now.
-func newGeneration(now, burstNs int64) *generation {
+func newGeneration(now, burstNs, rate int64) *generation {
 	g := &generation{}
-	g.tat.Store(subSat(now, burstNs))
+	g.tat.init(subSat(now, burstNs), rate)
 	return g
 }
 

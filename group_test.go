@@ -729,14 +729,15 @@ func TestGroupSetTrafficCountsEveryByte(t *testing.T) {
 func TestGroupReleaseWithoutAcquirePanics(t *testing.T) {
 	root := NewGroup(nil)
 	g := NewGroup(root)
-	_ = root.Acquire()
+	_ = g.Acquire()
+	defer g.Release()
 	defer func() {
 		if recover() == nil {
 			t.Fatal("Release without Acquire did not panic")
 		}
-		if g.Conns() != 0 || root.Conns() != 1 {
-			t.Fatalf("Conns() after the panic: g %d, root %d; want 0, 1", g.Conns(), root.Conns())
+		if g.Conns() != 1 || root.Conns() != 1 {
+			t.Fatalf("Conns() after the panic: g %d, root %d; want 1, 1", g.Conns(), root.Conns())
 		}
 	}()
-	g.Release()
+	root.Release()
 }
