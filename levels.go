@@ -95,13 +95,13 @@ type hierarchyBuffers struct {
 // the channel that the Switch they came through closes when it changes
 // limiter.
 type levels struct {
-	groups   []groupStamp
-	write    bool
 	buffers  *hierarchyBuffers
 	lv       []level
 	views    []level
 	switchCh *changeSignal
 	path     *changeSignal
+	groups   []groupStamp
+	write    bool
 	others   bool // a level of lv is not a Rate
 }
 

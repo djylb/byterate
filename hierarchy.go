@@ -59,11 +59,11 @@ func NewHierarchy(limiters ...Limiter) Reserver {
 // hierarchy is the Limiter of NewHierarchy: its levels that limit, in order,
 // and the views of Counters, counted once the others accept a charge.
 type hierarchy struct {
-	groups  []groupStamp // ancestors whose hook counters this direction charges
-	write   bool
 	buffers hierarchyBuffers
 	lv      []level
 	views   []level
+	groups  []groupStamp // ancestors whose hook counters this direction charges
+	write   bool
 	others  bool // a level of lv is not a Rate
 }
 

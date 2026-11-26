@@ -509,10 +509,10 @@ func (c *Counter) countsWithin(n *groupNode) bool {
 	})
 }
 
-// countsAbove reports whether c counts a Group at or above n. cycleMu must
+// countsAbove reports whether t counts a Group at or above n. cycleMu must
 // be held.
-func (c *tally) countsAbove(n *groupNode) bool {
-	return c.anySource(func(s source) bool {
+func (t *tally) countsAbove(n *groupNode) bool {
+	return t.anySource(func(s source) bool {
 		v, ok := s.(*groupNode)
 		return ok && n.within(v)
 	})

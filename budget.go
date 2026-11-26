@@ -125,8 +125,8 @@ type budgetExpiry struct {
 type budgetSteps struct {
 	changed *changeSignal
 	steps   []budgetStep
-	hasStop bool
 	stopAt  int64
+	hasStop bool
 	pause   bool
 }
 
