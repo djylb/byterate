@@ -79,10 +79,10 @@ func errStr(err error) string {
 }
 
 var differentialScenarios = []struct {
-	name string
 	run  func(r *diffRecorder)
+	name string
 }{
-	{"rate gcra", func(r *diffRecorder) {
+	{name: "rate gcra", run: func(r *diffRecorder) {
 		rt := NewRate(1000)
 		for _, n := range []int64{500, 1500, 700, 3000, 10} {
 			r.logf("wait %d %s", n, errStr(rt.Wait(bg, n)))
@@ -101,7 +101,7 @@ var differentialScenarios = []struct {
 		rt.SetBurst(100 * time.Millisecond)
 		r.logf("burst %v; wait 1000 %s", rt.Burst(), errStr(rt.Wait(bg, 1000)))
 	}},
-	{"hierarchy", func(r *diffRecorder) {
+	{name: "hierarchy", run: func(r *diffRecorder) {
 		a, b := NewRate(1000), NewRate(4000)
 		h := NewHierarchy(a, b)
 		for _, n := range []int64{3000, 1000, 500} {
@@ -119,7 +119,7 @@ var differentialScenarios = []struct {
 		cancel()
 		r.logf("after cancel wait 100 %s", errStr(a.Wait(bg, 100)))
 	}},
-	{"budget steps", func(r *diffRecorder) {
+	{name: "budget steps", run: func(r *diffRecorder) {
 		slow := NewRate(1000)
 		bud := NewBudget(Step{After: 10000, Limit: slow}, Step{After: 20000, Stop: true})
 		var steps []string
@@ -143,7 +143,7 @@ var differentialScenarios = []struct {
 		r.logf("setused used=%d remaining=%d", bud.Used(), bud.Remaining())
 		r.logf("steps %v", steps)
 	}},
-	{"budget leases on conns", func(r *diffRecorder) {
+	{name: "budget leases on conns", run: func(r *diffRecorder) {
 		bud := NewBudget(Step{After: 100 << 10, Stop: true})
 		c1 := NewConn(&nopNetConn{}, WithLimiter(bud))
 		c2 := NewConn(&nopNetConn{}, WithLimiter(bud))
@@ -167,7 +167,7 @@ var differentialScenarios = []struct {
 		_ = c2.Close()
 		r.logf("closed used=%d", bud.Used())
 	}},
-	{"switch", func(r *diffRecorder) {
+	{name: "switch", run: func(r *diffRecorder) {
 		slow, fast := NewRate(1000), NewRate(100000)
 		sw := NewSwitch(slow)
 		c := NewConn(&nopNetConn{}, WithLimiter(sw))
@@ -188,7 +188,7 @@ var differentialScenarios = []struct {
 		r.logf("unlimited write %d %s", n, errStr(err))
 		_ = c.Close()
 	}},
-	{"group tree", func(r *diffRecorder) {
+	{name: "group tree", run: func(r *diffRecorder) {
 		root := NewGroup(nil)
 		user := NewGroup(root)
 		tun := NewGroup(user)
@@ -209,9 +209,9 @@ var differentialScenarios = []struct {
 		_ = tun.Reads().Charge(300)
 		logGroups := func(what string) {
 			for _, g := range []struct {
-				n string
 				g *Group
-			}{{"root", root}, {"user", user}, {"tun", tun}, {"other", other}} {
+				n string
+			}{{n: "root", g: root}, {n: "user", g: user}, {n: "tun", g: tun}, {n: "other", g: other}} {
 				rd, wr := g.g.Traffic().Total()
 				r.logf("%s %s: traffic %d/%d conns %d", what, g.n, rd, wr, g.g.Conns())
 			}
@@ -243,7 +243,7 @@ var differentialScenarios = []struct {
 		_ = c4.Close()
 		logGroups("end")
 	}},
-	{"group budget leases", func(r *diffRecorder) {
+	{name: "group budget leases", run: func(r *diffRecorder) {
 		root := NewGroup(nil)
 		bud := NewBudget(Step{After: 50 << 10, Stop: true})
 		root.SetLimiters(bud, bud)
@@ -264,7 +264,7 @@ var differentialScenarios = []struct {
 		_ = c.Close()
 		r.logf("closed used=%d", bud.Used())
 	}},
-	{"group slots", func(r *diffRecorder) {
+	{name: "group slots", run: func(r *diffRecorder) {
 		root := NewGroup(nil)
 		root.SetMaxConns(2)
 		a, b := NewGroup(root), NewGroup(root)
@@ -302,7 +302,7 @@ var differentialScenarios = []struct {
 		cancel()
 		r.logf("move a under b %s conns b=%d root=%d", errStr(a.SetParent(b)), b.Conns(), root.Conns())
 	}},
-	{"counter", func(r *diffRecorder) {
+	{name: "counter", run: func(r *diffRecorder) {
 		var c Counter
 		c.Add(100, 200)
 		r.logf("total %v", fmt2(c.Total()))
@@ -347,7 +347,7 @@ var differentialScenarios = []struct {
 		_ = cc.Close()
 		_ = m.Close()
 	}},
-	{"conn limiters", func(r *diffRecorder) {
+	{name: "conn limiters", run: func(r *diffRecorder) {
 		rt := NewRate(1000)
 		c := NewConn(&nopNetConn{}, WithLimiters(nil, rt))
 		buf := make([]byte, 1500)
@@ -369,7 +369,7 @@ var differentialScenarios = []struct {
 		r.logf("deadline write %d %s", n, errStr(err))
 		_ = c.Close()
 	}},
-	{"budget pause", func(r *diffRecorder) {
+	{name: "budget pause", run: func(r *diffRecorder) {
 		slow := NewRate(1000)
 		bud := NewBudget(Step{After: 1000, Pause: true})
 		c := NewConn(&nopNetConn{}, WithLimiter(bud))

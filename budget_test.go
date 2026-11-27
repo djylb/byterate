@@ -275,7 +275,7 @@ func TestBudgetChangesKeepConnections(t *testing.T) {
 		start := time.Now()
 		go func() {
 			n, err := conn.Write(make([]byte, 100000))
-			done <- ioResult{n, err}
+			done <- ioResult{n: n, err: err}
 		}()
 		time.Sleep(time.Second)
 		slow.SetLimit(2000) // a new slow-down speed

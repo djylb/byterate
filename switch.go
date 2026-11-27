@@ -28,9 +28,9 @@ type Switch struct {
 // switchState is one Limiter of a Switch, the channel that Set closes when
 // it replaces it, and the Switch itself as a level, for its own waits.
 type switchState struct {
-	t       target
-	self    [1]level
 	changed *changeSignal
+	self    [1]level
+	t       target
 }
 
 // noSwitchState is the state of a zero Switch: no Limiter, never changed by

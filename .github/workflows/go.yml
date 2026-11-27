@@ -22,6 +22,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
+        # Offline inspections may have no metadata for these setup-go inputs.
+        #noinspection UndefinedParamsPresent
         with:
           go-version-file: ${{ matrix.go == 'go.mod' && 'go.mod' || '' }}
           go-version: ${{ matrix.go == 'stable' && 'stable' || '' }}
@@ -51,6 +53,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
+        # Offline inspections may have no metadata for these setup-go inputs.
+        #noinspection UndefinedParamsPresent
         with:
           go-version-file: go.mod
           cache: false
@@ -72,6 +76,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
+        # Offline inspections may have no metadata for these setup-go inputs.
+        #noinspection UndefinedParamsPresent
         with:
           go-version-file: go.mod
           cache: false
@@ -89,6 +95,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
+        # Offline inspections may have no metadata for these setup-go inputs.
+        #noinspection UndefinedParamsPresent
         with:
           go-version: stable
           cache: false

@@ -240,13 +240,9 @@ func TestDisableBetweenChargeAndWait(t *testing.T) {
 			op := get(strict)
 
 			var once sync.Once
-			hook := func(r *Rate) {
-				if r == strict {
-					once.Do(func() { strict.Reset(0) })
-				}
-			}
-			testHooks.reserved.Store(&hook)
-			defer testHooks.reserved.Store(nil)
+			strict.hooks = &rateHooks{reserved: func() {
+				once.Do(func() { strict.Reset(0) })
+			}}
 
 			done := make(chan struct{})
 			go func() {

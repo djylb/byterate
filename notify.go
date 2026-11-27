@@ -38,8 +38,8 @@ type readGrant struct {
 }
 type readCheck struct {
 	lv   *level
-	n    int64
 	path *changeSignal
+	n    int64
 }
 type recordReadChecks struct{}
 
@@ -56,7 +56,7 @@ func (v *levels) customReady(ctx context.Context, lv *level, n int64) (int64, er
 		if grant, ok := ctx.Value(recordReadChecks{}).(*readGrant); ok {
 			path := v.path
 
-			grant.checks = append(grant.checks, readCheck{lv, min(n, size), path})
+			grant.checks = append(grant.checks, readCheck{lv: lv, n: min(n, size), path: path})
 		}
 	}
 	return size, err
@@ -85,10 +85,10 @@ func (d *direction) probeRead(size int64, whole bool) (int64, error) {
 // a Budget that holds the read in a step with Pause, nil for a read that
 // waits for a Rate's debt.
 func (d *direction) probe(size int64, whole bool) (int64, *pauseGate, error) {
-	if g := d.cancel.current(); g.ended() {
-		return 0, nil, g.cause()
-	}
 	for {
+		if g := d.cancel.current(); g.ended() {
+			return 0, nil, g.cause()
+		}
 		st := d.sw.state()
 		var n int64
 		var err error
@@ -113,7 +113,8 @@ func (d *direction) probe(size int64, whole bool) (int64, *pauseGate, error) {
 				if pe.path == nil || pe.path == st.changed {
 					return 0, pe.gate, ErrWouldBlock
 				}
-				path := pe.gate.change.with(pe.path)
+				// The caller owns the cached gate until either configuration ends.
+				path := pe.path.with(pe.gate.change)
 				gate := path.notes.Load()
 				if gate == nil {
 					path.notes.CompareAndSwap(nil, &pauseGate{})
@@ -156,7 +157,7 @@ func (s *rateConn) tryRead(u readNotifier, b []byte) (int, error) {
 // in a step with Pause, it parks the call on the Budget's gate and on the
 // read's wait generation, without a goroutine: the change that may end the
 // pause, Close, the read deadline and SetLimiters advance it, to look at
-// the limit again. Otherwise a goroutine waits out the debt, as Read would,
+// the limit again. Otherwise, a goroutine waits out the debt, as Read would,
 // and then passes the call to u, so that the reader is called once both
 // the limit and u let it read; Close and the read deadline end the wait
 // and call f, for TryRead to return their error. The goroutine lives only

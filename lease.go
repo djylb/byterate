@@ -13,9 +13,9 @@ import (
 // it did not use. A Lease belongs to the period it was taken in: once a
 // Reset or SetUsed ends that period, Return and Settle change nothing.
 type Lease struct {
-	bytes int64
 	state *leaseState
 	per   *budgetPeriod
+	bytes int64
 }
 
 // Bytes returns the original grant.
@@ -221,10 +221,10 @@ func (c *leaseCredit) refill(want, need int64) error {
 }
 
 type lessees struct {
-	mu     sync.Mutex                 // registration and configuration only
 	m      map[*leaseSet]*leaseCredit // nil credit while charging the step limiter
 	active atomic.Pointer[leaseCredits]
 	n      atomic.Int64
+	mu     sync.Mutex // registration and configuration only
 }
 
 func (ls *lessees) publish() {
@@ -296,9 +296,9 @@ func (b *Budget) revoke() {
 // changes acquire the registration locks, in budget address order.
 type leaseSet struct {
 	credits atomic.Pointer[leaseCredits]
-	mu      sync.Mutex
 	budgets []*Budget
 	reports []*Budget
+	mu      sync.Mutex
 	recheck atomic.Bool
 	closed  bool
 }

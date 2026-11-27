@@ -2,6 +2,9 @@ package byterate
 
 import (
 	"errors"
+	"runtime"
+	"strconv"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -124,4 +127,156 @@ func TestSwitchSetToItselfPanics(t *testing.T) {
 		}
 	}()
 	s.Set(s)
+}
+
+// Read once on each connection while all earlier subscriptions are still live.
+// The source always has data and the shared Switch has no debt.
+func firstReadsOnSwitch(tb testing.TB, n int) {
+	tb.Helper()
+	opt := WithLimiters(NewSwitch(nil), nil)
+	conns := make([]*Conn, n)
+	var buf [1]byte
+	for i := range conns {
+		c := NewConn(&nopNetConn{}, opt)
+		conns[i] = c
+		if got, err := c.Read(buf[:]); got != 1 || err != nil {
+			tb.Fatalf("Read = %d, %v", got, err)
+		}
+	}
+	for _, c := range conns {
+		if err := c.Close(); err != nil {
+			tb.Fatal(err)
+		}
+	}
+}
+
+func TestSharedSwitchAllocationGrowth(t *testing.T) {
+	allocated := func(n int) uint64 {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		firstReadsOnSwitch(t, n)
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	const small, large = 64, 2048
+	base := allocated(small)
+	total := allocated(large)
+	// Allow twice the small batch's bytes per connection for allocator and
+	// runtime overhead. Copying a growing subscriber slice exceeds this.
+	if total > 2*(large/small)*base {
+		t.Fatalf("%d connections allocated %d bytes, %d allocated %d; want linear growth", small, base, large, total)
+	}
+}
+
+func BenchmarkSharedSwitchFirstReads(b *testing.B) {
+	for _, n := range []int{64, 512, 2048} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				firstReadsOnSwitch(b, n)
+			}
+		})
+	}
+}
+
+func BenchmarkSharedSwitchCachedRead(b *testing.B) {
+	c := NewConn(&nopNetConn{}, WithLimiters(NewSwitch(nil), nil))
+	defer func() { _ = c.Close() }()
+	var buf [1]byte
+	if _, err := c.Read(buf[:]); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := c.Read(buf[:]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// An explicit close removes the weak entry synchronously. A dropped caller
+// must also leave a shared Switch that neither changes nor gets another read.
+func TestSharedSwitchReleasesSubscription(t *testing.T) {
+	for _, explicit := range []bool{true, false} {
+		shared := NewSwitch(nil)
+		set := func() *sync.Map {
+			c := NewConn(&nopNetConn{}, WithLimiters(shared, nil))
+			if _, err := c.Read(make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			s := shared.state().changed.observers
+			if s == nil {
+				t.Fatal("no subscription on the shared Switch")
+			}
+			if explicit {
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return s
+		}()
+		occupied := func() bool {
+			present := false
+			set.Range(func(_, _ any) bool { present = true; return false })
+			return present
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for occupied() {
+			if explicit || time.Now().After(deadline) {
+				t.Fatalf("shared Switch retained a registration (explicit Close = %t)", explicit)
+			}
+			runtime.GC()
+			time.Sleep(time.Millisecond)
+		}
+		runtime.KeepAlive(shared)
+	}
+}
+
+func TestSignalConcurrentJoinAndClose(t *testing.T) {
+	outer := newChangeSignal()
+	var inners [32]*changeSignal
+	var paths [len(inners)][2]*changeSignal
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range inners {
+		inners[i] = newChangeSignal()
+		for j := range paths[i] {
+			wg.Go(func() {
+				<-start
+				paths[i][j] = outer.with(inners[i])
+			})
+		}
+	}
+	close(start)
+	wg.Wait()
+	for i, pair := range paths {
+		if pair[0] != pair[1] || pair[0].changed() {
+			t.Fatalf("callers on path %d did not share a live signal", i)
+		}
+	}
+	// End half the paths from the inner end, then race outer close with
+	// fresh subscriptions and verify that every returned path wakes.
+	for i := 0; i < len(inners); i += 2 {
+		inners[i].close()
+		if outer.first.Load().forInner(inners[i]) != nil || outer.extraChild(inners[i]) != nil {
+			t.Fatal("closed inner configuration remained in the outer cache")
+		}
+	}
+	start = make(chan struct{})
+	var late [len(inners)]*changeSignal
+	for i := range late {
+		wg.Go(func() {
+			<-start
+			late[i] = outer.with(newChangeSignal())
+		})
+	}
+	close(start)
+	outer.close()
+	wg.Wait()
+	for i := range paths {
+		if !paths[i][0].changed() || !late[i].changed() {
+			t.Fatalf("missed close on path %d", i)
+		}
+	}
 }

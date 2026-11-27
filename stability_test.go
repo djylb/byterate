@@ -98,7 +98,7 @@ func TestHalfCloseWakesLimiter(t *testing.T) {
 					} else {
 						n, err = c.Write([]byte("x"))
 					}
-					done <- ioResult{n, err}
+					done <- ioResult{n: n, err: err}
 				}()
 				synctest.Wait()
 				var err error
@@ -114,7 +114,7 @@ func TestHalfCloseWakesLimiter(t *testing.T) {
 				select {
 				case result := <-done:
 					// A Read waits before reading, and a Write's grant is
-					// refunded, so neither moved or kept a byte.
+					// refunded, so neither moved nor kept a byte.
 					if result.n != 0 || !errors.Is(result.err, net.ErrClosed) {
 						t.Fatalf("half-closed operation = %+v, want 0 and net.ErrClosed", result)
 					}
@@ -157,12 +157,12 @@ func TestRefundWhileTemporarilyUnlimited(t *testing.T) {
 // Delay the first underlying setter after it has applied its deadline. A
 // second setter must not get between that update and the wrapper's update.
 type interleavedDeadlineConn struct {
-	deadlineReadConn
-	mu      sync.Mutex
-	last    time.Time
-	calls   int
 	release chan struct{}
 	entered chan struct{}
+	last    time.Time
+	deadlineReadConn
+	calls int
+	mu    sync.Mutex
 }
 
 func (c *interleavedDeadlineConn) SetReadDeadline(at time.Time) error {
@@ -299,11 +299,11 @@ func mallocs(n int, f func()) uint64 {
 func TestShortWaitMakesNoStopChannels(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
-		name string
 		get  func(r *Rate)
+		name string
 	}{
-		{"Wait", func(r *Rate) { _ = r.Wait(ctx, 1<<10) }},
-		{"hierarchical Wait", func(r *Rate) {
+		{name: "Wait", get: func(r *Rate) { _ = r.Wait(ctx, 1<<10) }},
+		{name: "hierarchical Wait", get: func(r *Rate) {
 			_ = NewHierarchy(r, NewRate(0)).Wait(ctx, 1<<10)
 		}},
 	} {

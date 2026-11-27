@@ -46,7 +46,7 @@ type Limiter interface {
 	// and the deadlines end.
 	Wait(ctx context.Context, n int64) error
 	// TryWait charges n bytes if the limit lets them through without
-	// waiting, as Wait would, and returns nil. Otherwise it charges nothing
+	// waiting, as Wait would, and returns nil. Otherwise, it charges nothing
 	// and returns ErrWouldWait, or the error of a limit that refuses the
 	// bytes, such as ErrBudgetExhausted.
 	TryWait(n int64) error

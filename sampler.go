@@ -10,8 +10,8 @@ import (
 // The Counters of SampleEverySecond, held weakly, and whether the ticker
 // that samples them runs.
 var sampler struct {
-	mu       sync.Mutex
 	counters []weak.Pointer[Counter]
+	mu       sync.Mutex
 	running  bool
 }
 

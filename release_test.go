@@ -35,8 +35,8 @@ func TestWriteReceiptRefundsEveryLevel(t *testing.T) {
 }
 
 type changingWriteConn struct {
-	scriptedConn
 	change func()
+	scriptedConn
 }
 
 func (c *changingWriteConn) Write([]byte) (int, error) {
@@ -107,16 +107,12 @@ func TestHierarchyResetBeforeLevelCharge(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		first, second := NewRate(1), NewRate(1000)
 		_ = first.Wait(bg, 2)
-		hook := func(r *Rate) {
-			if r == first {
-				// The second level restarts after the write begins but before
-				// it is charged. Its later charge must still be refundable.
-				second.Reset(1000)
-				first.Disable()
-			}
-		}
-		testHooks.reserved.Store(&hook)
-		defer testHooks.reserved.Store(nil)
+		first.hooks = &rateHooks{reserved: func() {
+			// The second level restarts after the write begins but before
+			// it is charged. Its later charge must still be refundable.
+			second.Reset(1000)
+			first.Disable()
+		}}
 		c := NewStream(&scriptedConn{writeErr: errors.New("failed")}, WithLimiter(NewHierarchy(first, second)))
 		_, _ = c.Write(make([]byte, 4))
 		if got := metered(second); got != 0 {
@@ -127,16 +123,11 @@ func TestHierarchyResetBeforeLevelCharge(t *testing.T) {
 
 // restartOnCharge restarts r once from inside its next charge, after the
 // charger has read r's generation, as a Reset on another goroutine can.
-func restartOnCharge(t *testing.T, r *Rate) {
-	t.Helper()
+func restartOnCharge(r *Rate) {
 	var once sync.Once
-	hook := func(c *Rate) {
-		if c == r {
-			once.Do(func() { r.Reset(r.Limit()) })
-		}
-	}
-	testHooks.charging.Store(&hook)
-	t.Cleanup(func() { testHooks.charging.Store(nil) })
+	r.hooks = &rateHooks{charging: func() {
+		once.Do(func() { r.Reset(r.Limit()) })
+	}}
 }
 
 // TestChargeAfterConcurrentReset charges a Rate that is restarted between
@@ -187,7 +178,7 @@ func TestChargeAfterConcurrentReset(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r := NewRate(1000)
 				_ = r.Wait(bg, 2000) // the burst, which the restart restores
-				restartOnCharge(t, r)
+				restartOnCharge(r)
 				start := time.Now()
 				if err := tc.charge(r); err != nil {
 					t.Fatal(err)
@@ -222,7 +213,7 @@ func TestResetRaceLandsInOneGeneration(t *testing.T) {
 					r := NewRate(1000)
 					if refunded {
 						r.reserve(1000)
-						r.Refund(1000) // tat back at the burst floor
+						r.Refund(1000) // restores the burst-floor timestamp
 					}
 					var elapsed time.Duration
 					run(func() {
@@ -274,9 +265,8 @@ func TestConvertDebtRetiresUnit(t *testing.T) {
 	})
 }
 
-// TestDisableWakesEveryWaiter disables a Rate that many connections and
-// callers of Wait wait on, spread over the channels of its generation: every
-// one must wake at once.
+// TestDisableWakesEveryWaiter disables a Rate shared by connections and callers
+// of Wait. Waiters on every channel of its generation must wake at once.
 func TestDisableWakesEveryWaiter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := NewRate(1000)

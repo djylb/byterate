@@ -129,8 +129,7 @@ func expand(one []level) levels {
 	return levels{lv: one, others: one[0].kind != kindRate}
 }
 
-// expandFixed is expand without a Switch's channel: a Switch, here the
-// current Limiter of another, stays a level of its own.
+// expandFixed expands a level while preserving a nested Switch as its own level.
 func expandFixed(one []level) levels {
 	switch one[0].kind {
 	case kindHierarchy:
@@ -193,8 +192,8 @@ func (t *target) tryWait(size, now int64, rc *receipt) error {
 // charge records n transferred bytes, as levels.charge does.
 func (t *target) charge(n int64) error { return t.chargeFlow(n, nil) }
 
-// chargeFlow is charge for the flow f, nil for none: after a ready of f
-// through the sparse lanes, its bytes go to those lanes too.
+// chargeFlow records n bytes for flow f. If ready used the sparse lanes
+// for f, those lanes also receive its bytes. A nil f denotes no flow.
 func (t *target) chargeFlow(n int64, f *waitTimer) error {
 	if t.fixed.lv != nil {
 		return t.fixed.chargeFlow(n, f, nil)
@@ -289,8 +288,8 @@ func requeue(size, q int64) (int64, bool) {
 
 // ready waits until the Rate levels have no debt worth a wait and the other
 // levels are ready, and returns how much of size a transfer may take: the
-// grant of every level or, when whole, all of size, which the other levels'
-// Ready then only has to allow. It charges nothing. t is the timer to wait
+// smallest grant across all levels, or the full size when whole is true
+// and every level allows it. It charges nothing. t is the timer to wait
 // in, nil for one per wait; v's switchCh, when closed, ends the wait with
 // errSwitched.
 func (v *levels) ready(ctx context.Context, t *waitTimer, size int64, whole, bound bool) (int64, error) {
@@ -340,9 +339,6 @@ func (v *levels) ready(ctx context.Context, t *waitTimer, size int64, whole, bou
 	return size, nil
 }
 
-// readyOthers asks the levels other than Rates whether they are ready for
-// size bytes, and returns the least they grant, at least 1, or all of size
-// when whole. A Counter's view is always ready.
 // waitRates charges size bytes at once to levels that are Rates alone and
 // waits out the longest debt. Rates never refuse a whole charge, so nothing
 // is recorded to give back.
@@ -359,6 +355,9 @@ func (v *levels) waitRates(ctx context.Context, t *waitTimer, size int64) error 
 	return waits.sleep(ctx, t, v.path)
 }
 
+// readyOthers asks the non-Rate levels how many bytes they can grant.
+// It returns the smallest grant (at least one byte), or size for a whole
+// transfer. A Counter's view is always ready.
 func (v *levels) readyOthers(ctx context.Context, t *waitTimer, size int64, whole, bound bool) (int64, error) {
 	if !v.others {
 		return size, nil
@@ -509,13 +508,13 @@ func cutOf(whole bool) cut {
 // It returns the bytes charged and records each charge in rc for a refund.
 // A level that refuses the charge, with an error other than ctx's, takes
 // back what v charged and leaves rc as it was. When ctx or v's switchCh ends
-// the wait, the charges stay in rc. rc may be nil for a whole charge of
-// Rates alone, which no level refuses and nobody refunds.
+// the wait, the charges stay in rc. Callers without a receipt use waitRates
+// for whole charges to Rates alone.
 func (v *levels) wait(ctx context.Context, t *waitTimer, size int64, c cut, rc *receipt) (int64, error) {
 	rc.useBuffer(v.buffers)
 	// The other levels first, also for a whole charge, so that one refusing
 	// does so before the others take the bytes and have to give them back.
-	size, err := v.readyOthers(ctx, t, size, c != cutAll, rc != nil && rc.bound)
+	size, err := v.readyOthers(ctx, t, size, c != cutAll, rc.bound)
 	if err != nil {
 		return 0, err
 	}
@@ -730,8 +729,8 @@ func (v *levels) reserve(size, now int64, rc *receipt, waits *waitSet, f *waitTi
 // levelWait is the wait one level of a hierarchical charge imposes: when it
 // ends, and the generation charged, whose Disable ends it early.
 type levelWait struct {
-	end int64 // nowNs at which the level allows the bytes
 	gen *generation
+	end int64 // nowNs at which the level allows the bytes
 }
 
 // waitSet holds the waits of the Rate levels of a charge that must wait at

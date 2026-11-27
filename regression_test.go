@@ -165,8 +165,11 @@ func TestPublicGrantSurvivesChange(t *testing.T) {
 	old, next := NewRate(0), NewRate(0)
 	s := NewSwitch(old)
 	g, err := Reserve(bg, s, 1, 10)
-	if err != nil || g.Bytes() != 10 {
-		t.Fatal(g.Bytes(), err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Bytes() != 10 {
+		t.Fatal(g.Bytes())
 	}
 	s.Set(next)
 	g.Settle(3)
@@ -356,19 +359,6 @@ func BenchmarkGroupUnchargedWrite(b *testing.B) {
 	}
 }
 
-func TestPausedDeadlineCallbackReenters(t *testing.T) {
-	c := NewConn(notifyNetConn{Conn: &nopNetConn{}, notifyStream: &notifyStream{}}, WithLimiter(NewBudget(Step{Pause: true})))
-	defer func() { _ = c.Close() }()
-	called := make(chan error, 1)
-	c.Notifying().(readNotifier).NotifyReadable(func() { called <- c.SetReadDeadline(time.Time{}) })
-	if err := c.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-called; err != nil {
-		t.Fatal(err)
-	}
-}
-
 type cancelReady struct {
 	Limiter
 	entered, ended chan struct{}
@@ -443,8 +433,8 @@ func TestNestedDatagramStaysWhole(t *testing.T) {
 }
 
 type abortLink struct {
+	_ [0][]byte // keep the wrapper value uncomparable
 	net.Conn
-	_ []byte
 }
 
 func (w abortLink) NetConn() net.Conn { return w.Conn }
@@ -472,28 +462,28 @@ func (l *abortLeaf) Abort(cause error) { l.cause = cause }
 
 type lingerLink struct {
 	net.Conn
-	called bool
+	linger int
 }
 
-func (l *lingerLink) NetConn() net.Conn   { return l.Conn }
-func (l *lingerLink) SetLinger(int) error { l.called = true; return nil }
+func (l *lingerLink) NetConn() net.Conn       { return l.Conn }
+func (l *lingerLink) SetLinger(sec int) error { l.linger = sec; return nil }
 func TestAbortTraversal(t *testing.T) {
 	leaf := &abortLeaf{}
 	var c net.Conn = leaf
 	for range 32 {
-		c = abortLink{c, []byte{1}}
+		c = abortLink{Conn: c}
 	}
-	outer := &lingerLink{Conn: c}
+	outer := &lingerLink{Conn: c, linger: -1}
 	cause := errors.New("aborted")
 	abortBeneath(outer, cause)
-	if !errors.Is(leaf.cause, cause) || outer.called {
+	if !errors.Is(leaf.cause, cause) || outer.linger != -1 {
 		t.Fatal("nested abort did not take priority")
 	}
 	calls := 0
 	abortBeneath(cyclicLink{calls: &calls, f: func() {}}, cause)
 	outer.Conn = outer
 	abortBeneath(outer, cause)
-	if !outer.called {
+	if outer.linger != 0 {
 		t.Fatal("cyclic chain lost linger")
 	}
 }
@@ -621,8 +611,11 @@ func TestSplitGrantReportsSettledUsage(t *testing.T) {
 	var reports []int64
 	b.OnStep(func(_ int, n int64) { reports = append(reports, n) })
 	g, err := Reserve(bg, b, 12, 20)
-	if err != nil || g.Bytes() != 12 {
-		t.Fatal(g.Bytes(), err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Bytes() != 12 {
+		t.Fatal(g.Bytes())
 	}
 	g.Settle(0)
 	if len(reports) != 0 || b.Used() != 0 {
@@ -651,17 +644,24 @@ func TestStepReentersLimitedWrite(t *testing.T) {
 	}
 }
 
-func TestNestedDeadlineCallback(t *testing.T) {
-	inner := NewConn(notifyNetConn{Conn: &nopNetConn{}, notifyStream: &notifyStream{}}, WithLimiter(NewBudget(Step{Pause: true})))
-	outer := NewConn(inner)
-	defer func() { _ = outer.Close() }()
-	called := make(chan error, 1)
-	inner.Notifying().(readNotifier).NotifyReadable(func() { called <- outer.SetReadDeadline(time.Time{}) })
-	if err := outer.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-called; err != nil || outer.read.cancel.current().ended() || inner.read.cancel.current().ended() {
-		t.Fatal("deadline was not cleared", err)
+func TestPausedDeadlineCallbackReenters(t *testing.T) {
+	for _, name := range []string{"direct", "nested"} {
+		t.Run(name, func(t *testing.T) {
+			inner := NewConn(notifyNetConn{Conn: &nopNetConn{}, notifyStream: &notifyStream{}}, WithLimiter(NewBudget(Step{Pause: true})))
+			outer := inner
+			if name == "nested" {
+				outer = NewConn(inner)
+			}
+			defer func() { _ = outer.Close() }()
+			called := make(chan error, 1)
+			inner.Notifying().(readNotifier).NotifyReadable(func() { called <- outer.SetReadDeadline(time.Time{}) })
+			if err := outer.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-called; err != nil || outer.read.cancel.current().ended() || inner.read.cancel.current().ended() {
+				t.Fatal("deadline was not cleared", err)
+			}
+		})
 	}
 }
 
@@ -712,8 +712,11 @@ func TestSaturatedLeases(t *testing.T) {
 	b := NewBudget()
 	b.SetUsed(maxI64 - 1)
 	l, err := b.Lease(7)
-	if err != nil || l.Bytes() != 1 {
-		t.Fatal(l.Bytes(), err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.Bytes() != 1 {
+		t.Fatal(l.Bytes())
 	}
 	full, err := b.Lease(7)
 	b.Return(full, 7)
@@ -750,11 +753,9 @@ func TestSparseReadKeepsGeneration(t *testing.T) {
 		w := NewReader(bytes.NewReader(nil), WithLimiter(lim))
 		w.read.timer.flowLane.Store(true)
 		old := genOf(r)
-		hook := func(*Rate) { r.Reset(1) }
-		testHooks.reserved.Store(&hook)
+		r.hooks = &rateHooks{reserved: func() { r.Reset(1) }}
 		a := readAdmission{target: w.read.sw.state()}
 		err := a.finish(&w.read, 100, nil)
-		testHooks.reserved.Store(nil)
 		_ = w.Close()
 		if err != nil || old.sparse.Load() == 0 || genOf(r).sparse.Load() != 0 {
 			t.Fatal(many, err, genOf(r).sparse.Load())
@@ -1094,9 +1095,15 @@ func TestOutstandingGrantsDoNotReachStep(t *testing.T) {
 	}
 	b.SetUsed(maxI64 - 1)
 	g, err := Reserve(bg, b, 100, 100)
+	if !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatal(err)
+	}
+	if g != (Grant{}) {
+		t.Fatal("failed reservation returned a live grant")
+	}
 	g.Settle(0)
-	if !errors.Is(err, ErrBudgetExhausted) || g.Bytes() != 0 || b.Used() != maxI64-1 {
-		t.Fatal(err, g.Bytes(), b.Used())
+	if b.Used() != maxI64-1 {
+		t.Fatal(b.Used())
 	}
 }
 
@@ -1120,8 +1127,8 @@ func TestRemovingOuterStepNotifiesReader(t *testing.T) {
 
 type overlappingCharges struct {
 	Limiter
-	block            atomic.Bool
 	entered, release chan struct{}
+	block            atomic.Bool
 }
 
 func (l *overlappingCharges) Charge(n int64) error {

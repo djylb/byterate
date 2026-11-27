@@ -75,16 +75,16 @@ type srcSlot struct {
 	srcEntry
 }
 
-// srcEntry is a source attached to a tally: its totals when attached, and
-// the attaches not yet detached.
+// srcEntry is a source attached to a tally: its totals at attachment and
+// its outstanding attachment count.
 type srcEntry struct {
 	base [2]int64
 	refs int
 }
 
-// sum returns the bytes that the Meters of sh counted while attached, and
-// those its detached sources counted, and appends its Groups' nodes to
-// kids, to be read without the lock. sh.mu must be held.
+// sum returns the bytes from attached Meters and detached sources.
+// It appends Group nodes to kids for reading outside the lock.
+// sh.mu must be held.
 func (sh *srcShard) sum(kids []kid) ([2]int64, []kid) {
 	v := sh.kept
 	add := func(s source, e *srcEntry) {
@@ -123,8 +123,7 @@ func addCounted(v [2]int64, s source, e *srcEntry) [2]int64 {
 	return [2]int64{v[0] + tot[0] - e.base[0], v[1] + tot[1] - e.base[1]}
 }
 
-// put adds an attach of s with base tot to sh, and reports whether s is
-// new. sh.mu must be held.
+// put registers s with entry e and reports whether s is new. sh.mu must be held.
 func (sh *srcShard) put(s source, e srcEntry) bool {
 	if sh.one.src == s {
 		sh.one.refs += e.refs
@@ -164,8 +163,8 @@ func (sh *srcShard) shrink() {
 // smaller maps cost little enough as they are.
 const minShrink = 64
 
-// drop ends an attach of s with tot its totals now, and reports whether
-// that was its last one, which keeps its bytes in sh. sh.mu must be held.
+// drop removes a reference to s. At the last reference, it retains the
+// counted bytes from tot and returns true. sh.mu must be held.
 func (sh *srcShard) drop(s source, tot [2]int64) bool {
 	var e srcEntry
 	switch old, ok := sh.m[s]; {
@@ -267,7 +266,7 @@ func (t *tally) sourced() ([2]int64, bool) {
 }
 
 // attach adds the bytes s counts beyond tot, its totals now, to t. A
-// source attached more than once counts once, until as many detaches.
+// source contributes once until its last outstanding attachment ends.
 func (t *tally) attach(s source, tot [2]int64) {
 	sh := t.lock(s)
 	defer sh.mu.Unlock()
@@ -289,8 +288,8 @@ func (t *tally) containsMeter(m *Meter) bool {
 	return ok
 }
 
-// detach ends an attach of s, and with the last one stops adding its bytes
-// beyond tot, its totals now, keeping those it counted until then.
+// detach removes one attachment of s. After the last attachment, t keeps
+// the bytes s counted up to tot and stops tracking it.
 func (t *tally) detach(s source, tot [2]int64) {
 	if t.nsrc.Load() == 0 {
 		return

@@ -80,10 +80,10 @@ func WithWait(ctx context.Context) Option { return Option{ctx: ctx} }
 // options are the Options of a wrapper, merged.
 type options struct {
 	read, write Limiter
+	ctx         context.Context //nolint:containedctx // the merged WithWait, for Open's wait
 	counters    []*Counter
 	datagram    bool
 	drop        bool
-	ctx         context.Context //nolint:containedctx // the merged WithWait, for Open's wait
 }
 
 func mergeOptions(opts []Option) options {
@@ -112,11 +112,11 @@ func mergeOptions(opts []Option) options {
 // that the Counters and Budgets that hold it do not keep the wrapper: one
 // that is dropped without Close is settled once it is collected.
 type Meter struct {
+	node     *groupNode  // of the Group of the wrapper, nil for none
+	leases   [2]leaseSet // of reads and writes
 	read     meterSide
 	written  meterSide
-	leases   [2]leaseSet // of reads and writes
-	accounts sync.Mutex  // serializes attaching, detaching and posting completions after Close
-	node     *groupNode  // of the Group of the wrapper, nil for none
+	accounts sync.Mutex // serializes attaching, detaching and posting completions after Close
 }
 
 // meterSide keeps one direction's count on a separate cache line.
@@ -168,23 +168,22 @@ func (s *meterSide) count() int64 {
 // direction in its Meter, and charges them to the direction's limiter and
 // leases while it has any.
 type rateConn struct {
+	own [2]Limiter // the wrapper's own Limiters, under mu
+	c   io.Closer  // what Close closes, if anything
+	r   io.Reader  // nil for a wrapper of writes alone
+	w   io.Writer  // nil for a wrapper of reads alone
+	// tree is the root of the Group's tree when the wrapper last looked
+	// at its levels, and seen the root's version then.
+	tree        atomic.Pointer[treeVersion]
+	levels      *groupLevels // the levels of reg.group it applies, under mu
+	reg         *connReg
 	meter       *Meter
-	r           io.Reader // nil for a wrapper of writes alone
-	w           io.Writer // nil for a wrapper of reads alone
-	c           io.Closer // what Close closes, if anything
 	read, write direction
-
-	own     [2]Limiter   // the wrapper's own Limiters, under mu
-	levels  *groupLevels // the levels of reg.group it applies, under mu
-	reg     *connReg
-	cleanup runtime.Cleanup // runs reg.finish if the wrapper is dropped, under mu
+	cleanup     runtime.Cleanup // runs reg.finish if the wrapper is dropped, under mu
 	// mu serializes the changes of the wrapper's limiters: its own
 	// Limiters, and the levels of its Group, which it takes on at its next
 	// read or write after they change.
-	mu sync.Mutex
-	// tree is the root of the Group's tree when the wrapper last looked
-	// at its levels, and seen the root's version then.
-	tree     atomic.Pointer[treeVersion]
+	mu       sync.Mutex
 	settles  bool // cleanup is set, under mu
 	datagram bool // every Read and Write carries one whole message
 	drop     bool // drop datagrams that would wait for the limiter
@@ -216,29 +215,29 @@ const (
 
 // direction holds the limiting of one direction of a rateConn.
 type direction struct {
-	reg     *connReg
-	state   atomic.Uint32
-	version atomic.Uint64 // odd while publishing leases and limiter
-	// granted is set by the wait of NotifyReadable that found the limiter
-	// ready, for the TryRead it announces; see probeRead.
-	granted atomic.Pointer[readGrant]
-	side    *meterSide // the Meter's count of the direction, and leases' end
-	sw      Switch     // the limiter, replaced by apply
-	lim     target     // sw, prepared for charging
-	cancel  waitCancel // ended by Close and the deadlines
-	timer   waitTimer  // reused by the waits of every Rate it charges
+	cancel waitCancel // ended by Close and the deadlines
+	sw     Switch     // the limiter, replaced by apply
+	// src is the Limiter apply was given; charged lists the Budgets taken
+	// out of leasing because a step's Limit applies. Under mu.
+	src Limiter
 	// A limited stream serializes underlying writes. A rate-only stream
 	// may keep the turn between chunks, since its waits call no user limiter.
 	writing chan struct{}
+	side    *meterSide // the Meter's count of the direction, and leases' end
+	// granted is set by the wait of NotifyReadable that found the limiter
+	// ready, for the TryRead it announces; see probeRead.
+	granted atomic.Pointer[readGrant]
+	reg     *connReg
 	leases  *leaseSet // in the Meter
 	// conn is the wrapper, while it is opened in a Group, for load to
 	// look whether the Group's levels changed; nil otherwise.
-	conn *rateConn
-	mu   *sync.Mutex // the wrapper's
-	// src is the Limiter apply was given; charged lists the Budgets taken
-	// out of leasing because a step's Limit applies. Under mu.
-	src     Limiter
+	conn    *rateConn
+	mu      *sync.Mutex // the wrapper's
 	charged []*Budget
+	lim     target        // sw, prepared for charging
+	timer   waitTimer     // reused by the waits of every Rate it charges
+	version atomic.Uint64 // odd while publishing leases and limiter
+	state   atomic.Uint32
 }
 
 func (d *direction) init(s *rateConn, side *meterSide, leases *leaseSet) {
@@ -549,6 +548,8 @@ func (r *connReg) countLate(side *meterSide, n int64) {
 	defer m.accounts.Unlock()
 	side.final.Add(n)
 	for _, t := range r.late {
+		// detach records only addresses of counter and group tallies.
+		//noinspection GoMaybeNil
 		if m.node != nil && t != &m.node.sum && t.countsAbove(m.node) {
 			continue // the late addition to the group already reaches this counter
 		}
@@ -583,7 +584,7 @@ func (d *direction) unlockWrite() { <-d.writing }
 
 // grantWrite charges d's limiter for the next part of a write of size bytes
 // and waits until it may be sent. It returns how many bytes it charged,
-// which rc records for a refund on error: all of size when whole, as for a
+// which rc records for a refund on error: the full size when whole, as for a
 // datagram, and otherwise the grant of every level.
 func (d *direction) grantWrite(st *switchState, size int64, whole bool, rc *receipt) (int64, error) {
 	g := d.cancel.current()
@@ -725,8 +726,8 @@ func (d *direction) count(n int64) {
 
 // reservation binds the write to exactly the budget periods it debited.
 type reservation struct {
-	n       int64
 	credits leaseCredits
+	n       int64
 }
 
 func (rv *reservation) take(snapshot *leaseCredits, size, want int64) bool {
@@ -926,8 +927,8 @@ func (s *rateConn) Write(b []byte) (int, error) {
 // A limited stream keeps its turn across successive grants.
 type writeGrant struct {
 	notices         stepNotices
-	rc              receipt
 	rv              reservation
+	rc              receipt
 	size            int64
 	limited, locked bool
 	keepTurn        bool
@@ -1251,43 +1252,51 @@ func zeroCopySink(w io.Writer) bool {
 
 // CloseRead shuts down the reading side of the wrapped connection, as
 // *net.TCPConn does, or returns an error matching errors.ErrUnsupported when
-// it cannot. On success it also ends a read's limiter wait with net.ErrClosed.
+// it cannot. On success, it ends any pending read limiter wait with net.ErrClosed.
 func (s *rateConn) CloseRead() error {
 	if s == nil || s.c == nil {
 		return ErrNilConn
 	}
-	if cr, ok := s.c.(interface{ CloseRead() error }); ok {
-		err := cr.CloseRead()
-		if err == nil {
-			s.mu.Lock()
-			s.read.state.Or(dirClosed)
-			s.mu.Unlock()
-			s.read.cancel.close()
-		}
-		return err
+	cr, ok := s.c.(interface{ CloseRead() error })
+	if !ok {
+		return errCloseReadUnsupported
 	}
-	return errCloseReadUnsupported
+	return s.read.finishClose(cr.CloseRead())
 }
 
 // CloseWrite shuts down the writing side of the wrapped connection, as
 // *net.TCPConn and *tls.Conn do, or returns an error matching
-// errors.ErrUnsupported when it cannot. On success it also ends a write's
+// errors.ErrUnsupported when it cannot. On success, it ends any pending write
 // limiter wait with net.ErrClosed and refunds the unsent bytes.
 func (s *rateConn) CloseWrite() error {
 	if s == nil || s.c == nil {
 		return ErrNilConn
 	}
-	if cw, ok := s.c.(interface{ CloseWrite() error }); ok {
-		err := cw.CloseWrite()
-		if err == nil {
-			s.mu.Lock()
-			s.write.state.Or(dirClosed)
-			s.mu.Unlock()
-			s.write.cancel.close()
-		}
-		return err
+	cw, ok := s.c.(interface{ CloseWrite() error })
+	if !ok {
+		return errCloseWriteUnsupported
 	}
-	return errCloseWriteUnsupported
+	return s.write.finishClose(cw.CloseWrite())
+}
+
+// finishClose stops further I/O and wakes waiters after a successful half-close.
+func (d *direction) finishClose(err error) error {
+	if err == nil {
+		d.mu.Lock()
+		d.state.Or(dirClosed)
+		d.mu.Unlock()
+		d.endWaits()
+	}
+	return err
+}
+
+// endWaits cancels this direction before retiring its private configuration,
+// so waiters see the close error and shared limiters release its subscriptions.
+func (d *direction) endWaits() {
+	d.cancel.close()
+	if st := d.sw.st.Load(); st != nil {
+		st.changed.close()
+	}
 }
 
 // Close ends new I/O and limiter waits with net.ErrClosed and closes the
@@ -1302,8 +1311,8 @@ func (s *rateConn) Close() error {
 	s.read.state.Or(dirClosed)
 	s.write.state.Or(dirClosed)
 	s.mu.Unlock()
-	s.read.cancel.close()
-	s.write.cancel.close()
+	s.read.endWaits()
+	s.write.endWaits()
 	var err error
 	if s.c != nil {
 		err = s.c.Close()
@@ -1357,9 +1366,9 @@ func withDatagram(o options, c any) options {
 // Conn is the wrapper of a net.Conn made by NewConn and Group.Open. It
 // reports the wrapped connection's addresses and sets its deadlines.
 type Conn struct {
-	rateConn
-	conn net.Conn
 	dl   deadlines
+	conn net.Conn
+	rateConn
 }
 
 // NewConn wraps c so that its bytes are counted in the Meter, and, with
@@ -1489,9 +1498,9 @@ func (s *rateConn) init(r io.Reader, w io.Writer, c io.Closer, o options, g *Gro
 }
 
 // attachCounters attaches m, of a wrapper opened in a Group, to cs, unless
-// one of them counts the Group or an ancestor already. It holds the lock
-// of the topology checks for the check and the attaches alone, so that no
-// SetTraffic or SetParent makes them overlap meanwhile.
+// one of them counts the Group or an ancestor already. It holds the topology lock across
+// the check and attachment so SetTraffic and SetParent cannot introduce
+// an overlap between them.
 func attachCounters(m *Meter, cs []*Counter) error {
 	if len(cs) == 0 {
 		return nil
@@ -1566,9 +1575,9 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 // PacketConn is the wrapper of a net.PacketConn made by NewPacketConn and
 // Group.OpenPacketConn.
 type PacketConn struct {
-	s  rateConn // holds the directions and Close
-	pc net.PacketConn
 	dl deadlines
+	pc net.PacketConn
+	s  rateConn // holds the directions and Close
 }
 
 // NewPacketConn wraps c so that the datagrams it reads and writes are
@@ -1603,7 +1612,7 @@ func newPacketConn(c net.PacketConn, o options, g *Group) (*PacketConn, error) {
 // unlimited. A Group's levels still apply on top.
 func (c *Conn) SetLimiters(read, write Limiter) { c.rateConn.SetLimiters(read, write) }
 
-// SetLimiters replaces the Limiters of reads and writes, as Conn's does.
+// SetLimiters replaces the Limiters of reads and writes. See [Conn.SetLimiters].
 func (c *PacketConn) SetLimiters(read, write Limiter) { c.s.SetLimiters(read, write) }
 
 // Meter returns the Meter of the datagrams' bytes.
@@ -1767,20 +1776,20 @@ type deadliner interface {
 // late, reapply the winner to the underlying connection. Setters and their
 // notifications can thus reenter either wrapper in a nested connection.
 type deadlines struct {
-	mu          sync.Mutex
-	sequence    atomic.Uint64
 	read, write deadlineSetting
+	sequence    atomic.Uint64
+	mu          sync.Mutex
 }
 type deadlineSetting struct {
-	seq uint64
 	at  time.Time
+	seq uint64
 }
 
 func (dl *deadlines) set(c deadliner, s *rateConn, t time.Time, read, write bool) error {
 	if c == nil {
 		return ErrNilConn
 	}
-	next := deadlineSetting{dl.sequence.Add(1), t}
+	next := deadlineSetting{seq: dl.sequence.Add(1), at: t}
 	var err error
 	switch {
 	case read && write:

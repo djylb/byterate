@@ -79,9 +79,11 @@ if err != nil {
 defer c.Close() // gives the slot back
 
 user.Conns()                           // connections of the user and below
-read, written := user.Traffic().Load() // bytes read and written below the user
+read, written := user.Traffic().Total() // bytes read and written below the user
 readBps, writtenBps := user.Traffic().Throughput()
-tunnel.SetParent(otherUser)            // move the tunnel, its connections with it
+if err := tunnel.SetParent(otherUser); err != nil { // move the tunnel and its connections
+	return err
+}
 ```
 
 `Close` releases the slot once operations using leases or limiters have
@@ -153,6 +155,9 @@ bytes itself can lease too:
 
 ```go
 lease, err := daily.Lease(1 << 20) // up to 1 MiB, ErrBudgetExhausted once stopped
+if err != nil {
+	return err
+}
 // pass up to lease.Bytes() bytes
 daily.Settle(lease, sent)          // give back what was not used
 ```
@@ -268,7 +273,7 @@ Budgets with leases left, reads and writes without charging anything. Which
 path a read or write takes is chosen anew each time, and both give the same
 results: the same bytes counted, the same limits and budgets kept.
 
-**Limits.** Limits are in bytes per second; `0` or less means unlimited. After
+**Limits.** Limits are in bytes per second. A nonpositive limit is unlimited. After
 an idle period a `Rate` lets a burst through at once: two seconds' worth, or
 what `SetBurst` sets; a smaller burst smooths traffic out.
 `SetLimit` takes effect from the next charge and keeps what is owed: bytes

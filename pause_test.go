@@ -98,14 +98,14 @@ func TestPauseEndsWithCtxAndStop(t *testing.T) {
 // Reset, SetUsed, SetExpiry and the expiry itself wake the waits too.
 func TestPauseWokenByChanges(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		change func(b *Budget)
 		want   error
+		change func(b *Budget)
+		name   string
 	}{
-		{"Reset", func(b *Budget) { b.Reset() }, nil},
-		{"SetUsed", func(b *Budget) { b.SetUsed(1) }, nil},
-		{"SetExpiry", func(b *Budget) { b.SetExpiry(time.Now().Add(-time.Second)) }, ErrBudgetExhausted},
-		{"expiry", func(b *Budget) { b.SetExpiry(time.Now().Add(30 * time.Millisecond)) }, ErrBudgetExhausted},
+		{name: "Reset", change: func(b *Budget) { b.Reset() }, want: nil},
+		{name: "SetUsed", change: func(b *Budget) { b.SetUsed(1) }, want: nil},
+		{name: "SetExpiry", change: func(b *Budget) { b.SetExpiry(time.Now().Add(-time.Second)) }, want: ErrBudgetExhausted},
+		{name: "expiry", change: func(b *Budget) { b.SetExpiry(time.Now().Add(30 * time.Millisecond)) }, want: ErrBudgetExhausted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := NewBudget(Step{After: 5, Pause: true})

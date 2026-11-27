@@ -2,6 +2,8 @@ package byterate
 
 import (
 	"math/rand/v2"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 	"weak"
@@ -35,13 +37,6 @@ var epoch = time.Now().Add(-time.Second) // Add keeps the monotonic reading
 func nowNs() int64 {
 	return int64(time.Since(epoch))
 }
-
-// cacheLinePad separates fields written by different cores. cacheLineSize,
-// set per architecture, is the size of the lines it pads to; objects whose
-// size is a multiple of it are aligned to it by the allocator. A field set
-// padded with [(cacheLineSize - unsafe.Sizeof(f)%cacheLineSize) %
-// cacheLineSize]byte fills whole lines at the sizes of the architecture.
-type cacheLinePad [cacheLineSize]byte
 
 // sleepResult says how a wait ended.
 type sleepResult uint8
@@ -126,20 +121,46 @@ func (w *waitTimer) sleep(waitNs int64, g *generation, done, switchCh <-chan str
 	return w.sleepOn(waitNs, g.stops(), done, switchCh)
 }
 
-// Each configuration owns its signal. A path through two configurations
-// caches a joint signal so even very deep waits select on one channel.
+// Each configuration owns its signal. The outer configuration caches a joint
+// signal per inner configuration, so even very deep waits select on one channel.
 type changeSignal struct {
-	done  chan struct{}
-	notes atomic.Pointer[pauseGate]
-	links atomic.Pointer[[]changeLink]
-}
-type changeLink struct {
-	other    *changeSignal // for a child cached on the outer configuration
-	child    *changeSignal
-	observer weak.Pointer[changeSignal] // inner configurations do not retain callers
+	done      chan struct{}
+	notes     atomic.Pointer[pauseGate]
+	first     atomic.Pointer[signalLink] // the usual single cached child
+	more      atomic.Pointer[sync.Map]   // additional inner -> child pairs, if needed
+	observers *sync.Map                  // weak child keys only, under mu until detached
+	parents   *signalLink                // nil on a configuration
+	mu        sync.Mutex                 // serializes registration with closing done and detaching observers
 }
 
-var closedLinks = new([]changeLink)
+type signalLink struct {
+	outer, inner, child *changeSignal
+	observer            signalObserver
+	cleanup             runtime.Cleanup
+}
+
+// The cleanup can keep the registry alive: it contains only weak keys and
+// has no reference back to the configuration or to the joint signal.
+type signalObserver struct {
+	set   *sync.Map
+	child weak.Pointer[changeSignal]
+}
+
+func (o signalObserver) remove() { o.set.Delete(o.child) }
+
+func (p *signalLink) unlink() {
+	p.cleanup.Stop()
+	p.observer.remove()
+	// Serialize with publication: the inner configuration can close its
+	// observer before the outer configuration finishes caching the child.
+	p.outer.mu.Lock()
+	if p.outer.first.Load() == p {
+		p.outer.first.Store(nil)
+	} else if more := p.outer.more.Load(); more != nil {
+		more.CompareAndDelete(p.inner, p.child)
+	}
+	p.outer.mu.Unlock()
+}
 
 func newChangeSignal() *changeSignal { return &changeSignal{done: make(chan struct{})} }
 func (s *changeSignal) channel() <-chan struct{} {
@@ -150,45 +171,43 @@ func (s *changeSignal) channel() <-chan struct{} {
 }
 func (s *changeSignal) changed() bool { return s != nil && signaled(s.done) }
 
-func (l changeLink) target() *changeSignal {
-	if l.child != nil {
-		return l.child
-	}
-	return l.observer.Value()
-}
-
 func (s *changeSignal) close() {
-	links := s.links.Swap(closedLinks)
-	if links == closedLinks {
+	s.mu.Lock()
+	if s.changed() {
+		s.mu.Unlock()
 		return
 	}
 	close(s.done)
+	first, more := s.first.Swap(nil), s.more.Swap(nil)
+	observers, parents := s.observers, s.parents
+	s.observers, s.parents = nil, nil
+	s.mu.Unlock()
+
+	if parents != nil {
+		parents.unlink()
+	}
 	if gate := s.notes.Load(); gate != nil {
 		gate.open()
 	}
-	if links != nil {
-		for _, l := range *links {
-			if t := l.target(); t != nil {
-				t.close()
+	if first != nil {
+		first.child.close()
+	}
+	if more != nil {
+		more.Range(func(_, value any) bool {
+			value.(*changeSignal).close()
+			return true
+		})
+	}
+	if observers != nil {
+		observers.Range(func(key, _ any) bool {
+			if child := key.(weak.Pointer[changeSignal]).Value(); child != nil {
+				child.close()
 			}
-		}
+			return true
+		})
 	}
 }
 
-// link removes expired subscriptions when publishing a new cache entry.
-func (s *changeSignal) link(old *[]changeLink, l changeLink) bool {
-	var next []changeLink
-	if old != nil {
-		next = make([]changeLink, 0, len(*old)+1)
-		for _, v := range *old {
-			if t := v.target(); t != nil && !t.changed() {
-				next = append(next, v)
-			}
-		}
-	}
-	next = append(next, l)
-	return s.links.CompareAndSwap(old, &next)
-}
 func (s *changeSignal) with(other *changeSignal) *changeSignal {
 	if other == nil || s == other {
 		return s
@@ -196,35 +215,96 @@ func (s *changeSignal) with(other *changeSignal) *changeSignal {
 	if s == nil {
 		return other
 	}
-	for {
-		old := s.links.Load()
-		if old == closedLinks {
-			return s
-		}
-		if old != nil {
-			for _, l := range *old {
-				if l.other == other {
-					return l.child
-				}
-			}
-		}
-		child := newChangeSignal()
-		// Subscribe before publishing, so every reader of the cached
-		// signal sees all subsequent changes of either configuration.
-		for {
-			watchers := other.links.Load()
-			if watchers == closedLinks {
-				return other
-			}
-			if other.link(watchers, changeLink{observer: weak.Make(child)}) {
-				break
-			}
-		}
-		if s.link(old, changeLink{other: other, child: child}) {
-			return child
-		}
-		child.close()
+	if child := s.first.Load().forInner(other); child != nil {
+		return child
 	}
+	return s.join(other)
+}
+
+func (p *signalLink) forInner(inner *changeSignal) *changeSignal {
+	if p != nil && p.inner == inner {
+		return p.child
+	}
+	return nil
+}
+
+func (s *changeSignal) join(other *changeSignal) *changeSignal {
+	if child := s.extraChild(other); child != nil {
+		return child
+	}
+	if s.changed() {
+		return s
+	}
+	link := other.subscribe(s)
+	if link == nil {
+		return other
+	}
+	chosen := s.publish(link)
+	if chosen != link.child {
+		link.child.close()
+	}
+	return chosen
+}
+
+func (s *changeSignal) extraChild(inner *changeSignal) *changeSignal {
+	if more := s.more.Load(); more != nil {
+		if child, ok := more.Load(inner); ok {
+			return child.(*changeSignal)
+		}
+	}
+	return nil
+}
+
+// subscribe registers with the inner configuration before the outer cache
+// publishes the child. No operation holds both parents' locks.
+func (s *changeSignal) subscribe(outer *changeSignal) *signalLink {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changed() {
+		return nil
+	}
+	if s.observers == nil {
+		s.observers = new(sync.Map)
+	}
+	child := newChangeSignal()
+	o := signalObserver{set: s.observers, child: weak.Make(child)}
+	link := &signalLink{
+		outer: outer, inner: s, child: child, observer: o,
+		cleanup: runtime.AddCleanup(child, signalObserver.remove, o),
+	}
+	child.parents = link
+	o.set.Store(o.child, struct{}{})
+	return link
+}
+
+// publish chooses one live subscription for concurrent callers on the pair.
+func (s *changeSignal) publish(link *signalLink) *changeSignal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changed() {
+		return s
+	}
+	child, other := link.child, link.inner
+	if child.changed() {
+		return other
+	}
+	if cached := s.first.Load().forInner(other); cached != nil {
+		return cached
+	}
+	if cached := s.extraChild(other); cached != nil {
+		return cached
+	}
+	if s.first.Load() == nil {
+		s.first.Store(link)
+	} else {
+		more := s.more.Load()
+		if more == nil {
+			more = new(sync.Map)
+			s.more.Store(more)
+		}
+		more.Store(other, child)
+	}
+	return child
 }
 
 // sleepOn is sleep with the channels of g, nil for none, which stopped
@@ -239,9 +319,9 @@ func (w *waitTimer) sleepOn(waitNs int64, g *stopper, done <-chan struct{}, chan
 	}
 	// A canceled operation needs no timer, including repeated writes after
 	// Close. Keep the check before taking one, but do not skip a live
-	// cancellation signal even for a sub-millisecond wait. A receive from one
-	// channel takes no lock while the channel is open, unlike a select of
-	// two, and the stop channel is shared with other waiters.
+	// cancellation signal even for a sub-millisecond wait. Testing each
+	// channel separately takes no lock while it is open. The stop channel
+	// is shared with other waiters.
 	if signaled(done) {
 		return canceled
 	}

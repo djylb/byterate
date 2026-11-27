@@ -32,13 +32,13 @@ type Rate struct {
 // rateFields are the fields of a Rate.
 type rateFields struct {
 	gen      atomic.Pointer[generation] // nil until a zero value's first charge or Enable
+	hooks    *rateHooks                 // configured before concurrent use in tests
 	rate     atomic.Int64               // bytes/s, <=0 => unlimited
 	burst    atomic.Int64               // ns of traffic passed at once after an idle period, 0 for burstWindowNs
-	debtRate int64                      // protected by mu: the limit tat's debt is reckoned at, the last one above 0
+	debtRate int64                      // last positive limit used to measure debt, under mu
 	mu       sync.Mutex                 // serializes Enable, Disable, SetLimit, and Clone; charges take no lock
 	disabled atomic.Bool                // written under mu
 	fair     atomic.Bool                // SetFair
-
 }
 
 // NewRate returns a Rate limited to limitBps bytes per second with a full
@@ -623,12 +623,12 @@ func (r *Rate) reserveCore(size, now int64) (wait int64, g *generation, metered,
 			}
 			continue
 		}
-		if hook := testHooks.charging.Load(); hook != nil {
-			(*hook)(r)
+		if h := r.hooks; h != nil && h.charging != nil {
+			h.charging()
 		}
 		wait, debt = g.charge(r, size, now)
 		// g was current throughout the charge, as generations never return.
-		// Otherwise an Enable retired g, which no longer limits anyone, and
+		// Otherwise, an Enable retired g, which no longer limits anyone, and
 		// the bytes are charged to the new generation instead.
 		if r.gen.Load() == g {
 			return wait, g, true, debt
@@ -672,23 +672,13 @@ func (g *generation) addDebt(r *Rate, size, now int64, immediate bool) (wait int
 }
 
 func (r *Rate) notifyReserved(wait int64) {
-	if wait > 0 {
-		if hook := testHooks.reserved.Load(); hook != nil {
-			(*hook)(r)
-		}
+	if wait > 0 && r.hooks != nil && r.hooks.reserved != nil {
+		r.hooks.reserved()
 	}
 }
 
-// testHooks are read by every charge, so they keep a cache line of their own.
-var testHooks struct {
-	_ cacheLinePad
-	// charging, if set, is called with a Rate at the start of a charge,
-	// after the charger has loaded its generation, so that tests can Reset
-	// the Rate there.
-	charging atomic.Pointer[func(*Rate)]
-	// reserved, if set, is called with a Rate whose charge must wait,
-	// between the charge and the wait, so that tests can Disable the Rate
-	// there.
-	reserved atomic.Pointer[func(*Rate)]
-	_        cacheLinePad
+// rateHooks let tests change one Rate at specific points in a charge.
+type rateHooks struct {
+	charging func() // after loading the generation, before charging it
+	reserved func() // after reserving bytes, before waiting
 }

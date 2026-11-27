@@ -67,12 +67,20 @@ func (e *TooManyConnsError) Group() *Group { return e.g }
 // All methods are safe for concurrent use. The zero value is a root without
 // limits.
 type Group struct {
-	// The fields fill two cache lines: the first is read by every charge of
-	// the Group's connections and its descendants' and written only when the
-	// Group changes, the second is written by every Acquire and Release
-	// below it.
+	// Separate cache lines hold the settings read by charges and the slot
+	// counts written by Acquire and Release.
+	groupLinksLine
+	groupSlotsLine
+}
+
+type groupLinksLine struct {
 	groupLinks
-	_ [(cacheLineSize - unsafe.Sizeof(groupLinks{})%cacheLineSize) % cacheLineSize]byte
+	_ [(cacheLineSize - (unsafe.Sizeof(groupLinks{})+unsafe.Sizeof(atomic.Uint64{}))%cacheLineSize) % cacheLineSize]byte
+	// ver changes when the root's tree changes, invalidating cached levels.
+	ver atomic.Uint64
+}
+
+type groupSlotsLine struct {
 	groupSlots
 	_      [(cacheLineSize - (unsafe.Sizeof(groupSlots{})+unsafe.Sizeof(atomic.Int64{}))%cacheLineSize) % cacheLineSize]byte
 	direct atomic.Int64 // slots acquired directly from this group
@@ -83,16 +91,12 @@ type groupLinks struct {
 	parent      atomic.Pointer[Group]
 	read, write atomic.Pointer[groupLimiter]
 	traffic     atomic.Pointer[Counter]
-	epoch       atomic.Uint64 // changed with the limiters and the Counter
 	// The levels that the Group's connections are charged to, kept until
 	// the Group or an ancestor changes, so that charges walk no tree and
 	// allocate nothing.
 	cache atomic.Pointer[groupLevels]
 	nd    atomic.Pointer[groupNode] // made on first use
-	// ver, while the Group is a root, changes with the levels of any Group
-	// of its tree and when SetParent moves a Group out of it, for the
-	// connections opened in the tree to look whether their levels changed.
-	ver atomic.Uint64
+	epoch atomic.Uint64             // changed with the limiters and the Counter
 }
 
 // groupNode is the sum of a Group's traffic, which its parent's sum, its
@@ -127,13 +131,13 @@ func (n *groupNode) within(a *groupNode) bool {
 
 // groupSlots are the fields of a Group that Acquire and Release write.
 type groupSlots struct {
-	conns    atomic.Int64              // slots taken in the Group and its descendants
-	maxConns atomic.Int64              // 0 for no cap
-	waiters  atomic.Pointer[slotQueue] // made by the first AcquireContext refused here
+	waiters atomic.Pointer[slotQueue] // made by the first AcquireContext refused here
 	// guard, while the Group is a root, keeps SetParent from changing its
 	// tree while Acquire or Release walk it, so that a moved Group takes
 	// its connections along exactly.
-	guard treeGuard
+	guard    treeGuard
+	conns    atomic.Int64 // slots taken in the Group and its descendants
+	maxConns atomic.Int64 // 0 for no cap
 }
 
 // groupLimiter holds a Limiter of a Group's own level.
@@ -286,8 +290,8 @@ func (g *Group) SetParent(p *Group) error {
 			return ErrGroupCycle
 		}
 	}
-	// A Traffic of the new ancestors that counts a Group or connection of
-	// g's subtree already would count its bytes twice once g is below.
+	// If an ancestor's Traffic already counts a Group or connection in g's
+	// subtree, moving g there would count those bytes twice.
 	for a := p; a != nil; a = a.parent.Load() {
 		if t := a.traffic.Load(); t != nil && t.countsWithin(g.node()) {
 			return ErrCounterOverlap
@@ -667,8 +671,7 @@ func (g *Group) Release() {
 	}
 }
 
-// give gives back a slot in g alone and wakes the waiter that has waited
-// longest for one.
+// give returns one of g's slots and wakes its longest-waiting caller.
 func (g *Group) give() {
 	g.conns.Add(-1)
 	g.wakeOne()
@@ -867,12 +870,12 @@ func (g *Group) acquireFor(ctx context.Context) error {
 // while the hook-style relays that charge Reads and Writes have no Meter and
 // count through the Counter views among these levels.
 type groupLevels struct {
-	chain       []groupStamp
-	read, write hierarchy
 	// The Limiters of the levels of each direction, from g up, without the
 	// view of g's sum: those of the wrappers opened in g, whose Meters
 	// count their bytes.
-	own [2][]Limiter
+	own         [2][]Limiter
+	chain       []groupStamp
+	read, write hierarchy
 }
 
 // groupStamp is a Group of a chain and its epoch when levels were built.

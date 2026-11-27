@@ -41,16 +41,16 @@ func TestTryWaitChargesAllOrNothing(t *testing.T) {
 	other := &hookLimiter{}
 	var budget *Budget
 	for _, tc := range []struct {
-		name string
 		l    func() Limiter
+		name string
 	}{
-		{"hierarchy", func() Limiter { return NewHierarchy(loose, other, NewRate(1000), c.writes()) }},
-		{"budget", func() Limiter {
+		{name: "hierarchy", l: func() Limiter { return NewHierarchy(loose, other, NewRate(1000), c.writes()) }},
+		{name: "budget", l: func() Limiter {
 			budget = NewBudget(Step{After: 0, Limit: NewRate(1000)}, Step{After: 10_000, Stop: true})
 			return NewHierarchy(loose, other, budget, c.writes())
 		}},
-		{"switch", func() Limiter { return NewHierarchy(loose, NewSwitch(NewRate(1000)), c.writes()) }},
-		{"group", func() Limiter {
+		{name: "switch", l: func() Limiter { return NewHierarchy(loose, NewSwitch(NewRate(1000)), c.writes()) }},
+		{name: "group", l: func() Limiter {
 			g := NewGroup(nil)
 			setWrite(g, NewRate(1000))
 			return NewHierarchy(loose, other, g.Writes())

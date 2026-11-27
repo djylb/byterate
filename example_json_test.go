@@ -40,10 +40,13 @@ func (r *savedRate) UnmarshalJSON(b []byte) error {
 // the methods also when the struct around it is not addressable.
 func ExampleRate_json() {
 	var user struct {
-		Name string     `json:"name"`
 		Rate *savedRate `json:"rate"`
+		Name string     `json:"name"`
 	}
-	_ = json.Unmarshal([]byte(`{"name":"alice","rate":{"limit":1048576}}`), &user)
+	if err := json.Unmarshal([]byte(`{"name":"alice","rate":{"limit":1048576}}`), &user); err != nil {
+		fmt.Println(err)
+		return
+	}
 	fmt.Println(user.Rate.Limit())
 	out, err := json.Marshal(user)
 	if err != nil {
@@ -53,5 +56,5 @@ func ExampleRate_json() {
 	fmt.Println(string(out))
 	// Output:
 	// 1048576
-	// {"name":"alice","rate":{"limit":1048576}}
+	// {"rate":{"limit":1048576},"name":"alice"}
 }

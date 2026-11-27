@@ -101,7 +101,11 @@ func TestNilRateSafety(t *testing.T) {
 	r.Reset(1)
 	r.Enable()
 	r.Disable()
-	_ = r.Wait(bg, 1)
+	// A nil Rate is an unlimited limiter, as documented on Rate.
+	//noinspection GoMaybeNil
+	if err := r.Wait(bg, 1); err != nil {
+		t.Fatal(err)
+	}
 	r.Refund(1)
 
 	if got := r.Limit(); got != 0 {
@@ -427,26 +431,29 @@ func TestRateChargeRefundDropsChargesBeforeReset(t *testing.T) {
 	}
 }
 
-// TestLayoutFillsCacheLines checks the sizes that keep a Rate's fields off
-// other data's cache lines: a Rate fills one line, and a generation two,
-// with the counters every charge writes alone on the second.
+// TestLayoutFillsCacheLines checks that each field group occupies whole
+// cache lines, including on architectures with smaller cache lines.
 func TestLayoutFillsCacheLines(t *testing.T) {
-	if got := unsafe.Sizeof(Rate{}); got != cacheLineSize {
-		t.Errorf("Rate is %d bytes, want %d", got, cacheLineSize)
+	span := func(size uintptr) uintptr { return (size + cacheLineSize - 1) / cacheLineSize * cacheLineSize }
+	if got, want := unsafe.Sizeof(Rate{}), span(unsafe.Sizeof(rateFields{})); got != want {
+		t.Errorf("Rate is %d bytes, want %d", got, want)
 	}
 	var g generation
-	if got := unsafe.Sizeof(g); got != 2*cacheLineSize {
-		t.Errorf("generation is %d bytes, want %d", got, 2*cacheLineSize)
+	debtSpan := span(unsafe.Sizeof(generationWrite{}))
+	if got, want := unsafe.Sizeof(g), debtSpan+cacheLineSize; got != want {
+		t.Errorf("generation is %d bytes, want %d", got, want)
 	}
-	if got := unsafe.Offsetof(g.tat); got != cacheLineSize {
-		t.Errorf("generation.tat at offset %d, want %d", got, cacheLineSize)
+	if got := unsafe.Offsetof(g.stopper); got != debtSpan {
+		t.Errorf("generation.stopper at offset %d, want %d", got, debtSpan)
 	}
 	var gr Group
-	if got := unsafe.Sizeof(gr); got != 2*cacheLineSize {
-		t.Errorf("Group is %d bytes, want %d", got, 2*cacheLineSize)
+	linksSpan := span(unsafe.Sizeof(groupLinks{}) + unsafe.Sizeof(gr.ver))
+	slotsSpan := span(unsafe.Sizeof(groupSlots{}) + unsafe.Sizeof(gr.direct))
+	if got, want := unsafe.Sizeof(gr), linksSpan+slotsSpan; got != want {
+		t.Errorf("Group is %d bytes, want %d", got, want)
 	}
-	if got := unsafe.Offsetof(gr.conns); got != cacheLineSize {
-		t.Errorf("Group.conns at offset %d, want %d", got, cacheLineSize)
+	if got := unsafe.Offsetof(gr.groupSlotsLine); got != linksSpan {
+		t.Errorf("Group slots at offset %d, want %d", got, linksSpan)
 	}
 }
 

@@ -49,8 +49,8 @@ func (s *stripes) add(i int, n int64) *atomic.Int64 {
 	return s.addSpread(i, n)
 }
 
-// addSpread is add once the base contended: to the goroutine's cell,
-// doubling the cells when it contends there too.
+// addSpread records the addition in the goroutine's cell after contention
+// on the base. It doubles the number of cells if the cell also contends.
 func (s *stripes) addSpread(i int, n int64) *atomic.Int64 {
 	set := s.cells.Load()
 	p := &set.cells[shardIndex(shardKey(), len(set.cells))].v[i]

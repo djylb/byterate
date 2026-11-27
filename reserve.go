@@ -31,7 +31,7 @@ type Reserver interface {
 	Acquire(ctx context.Context, minBytes, maxBytes int64) (int64, error)
 	// TryAcquire takes between minBytes and maxBytes, as many as the limit
 	// lets through at once, if that is at least minBytes, and returns how
-	// many it took. Otherwise it takes nothing and returns ErrWouldWait, or
+	// many it took. Otherwise, it takes nothing and returns ErrWouldWait, or
 	// first the error of a limit that refuses the bytes. TryAcquire(n, n)
 	// takes all n or none, as TryWait does; TryAcquire(1, n) takes what it
 	// can of n. A limited Rate never lets through more than its burst at
@@ -131,7 +131,7 @@ func bounds(minN, maxN int64) (lo, hi int64, ok bool) {
 	return min(max(minN, 1), maxN), maxN, true
 }
 
-// acquire is Acquire. A whole request charges its bytes at once. Otherwise
+// acquire is Acquire. A whole request charges its bytes at once. Otherwise,
 // it charges a grant of up to maxN as a cut charge does, then, when that
 // grant is below minN, the rest as one whole charge. Every charge is
 // recorded, so an error takes all of them back.

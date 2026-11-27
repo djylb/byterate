@@ -141,8 +141,8 @@ func TestCounterThroughputOfAdds(t *testing.T) {
 
 // fakeClock is a Clock that tests step by hand.
 type fakeClock struct {
-	mu  sync.Mutex
 	now time.Time
+	mu  sync.Mutex
 }
 
 func (c *fakeClock) Now() time.Time {

@@ -74,8 +74,8 @@ func (c *Counter) Set(read, written int64) {
 	c.shift([2]int64{read, written}, true)
 }
 
-// shift adds v to the totals, or with to makes them v, and to the baselines
-// of Swap and Throughput, so that neither reports the change.
+// shift adds v to the totals, or sets the totals to v when to is true.
+// It shifts both baselines by the change so Swap and Throughput omit it.
 func (c *Counter) shift(v [2]int64, to bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -183,10 +183,10 @@ func (c *Counter) Swap() (read, written int64) {
 // once a second sees about each second on its own, and one that reads every
 // N seconds sees the average of those N seconds. What it reports depends on
 // when the samples were taken, by any caller: call Sample once a second, as
-// from a ticker of the caller's, for readings that do not depend on how
-// often or by how many Throughput is called. Bytes counted before c's first
-// sample count in none. A span in which more was refunded than counted
-// reports 0 and takes the rest off the following ones.
+// from a ticker, to keep the sampling interval independent of Throughput
+// calls. Bytes counted before c's first sample are excluded. A span in
+// which more was refunded than counted reports 0 and takes the rest off
+// the following ones.
 func (c *Counter) Throughput() (readBps, writtenBps int64) {
 	if c == nil {
 		return 0, 0
@@ -245,10 +245,9 @@ func (c *Counter) throughput(now int64) [2]int64 {
 // on every read and write: c adds up its Meters when it is read, so that a
 // Counter shared by many connections costs their reads and writes nothing.
 // The bytes m counted before stay out of c. Detach ends it, keeping the
-// bytes in c. A Meter attached more than once counts once, until as many
-// Detaches. It returns ErrCounterOverlap, and attaches nothing, when c is
-// the Traffic of the Group m's wrapper was opened in or of an ancestor,
-// which counts m already.
+// bytes in c. A Meter contributes once until its last attachment ends.
+// Attach returns ErrCounterOverlap if c is the Traffic of the wrapper's
+// Group or an ancestor, since c already counts m.
 func (c *Counter) Attach(m *Meter) error {
 	if c == nil || m == nil {
 		return nil

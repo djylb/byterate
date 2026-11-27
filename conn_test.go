@@ -18,9 +18,9 @@ import (
 )
 
 type scriptedConn struct {
+	writeErr error
 	readBuf  []byte
 	writeN   int
-	writeErr error
 }
 
 func (c *scriptedConn) Read(b []byte) (int, error) {
@@ -125,8 +125,8 @@ func (l *plainLimiter) Charge(n int64) error {
 }
 
 type ioResult struct {
-	n   int
 	err error
+	n   int
 }
 
 // closeWhileBlocked starts op, closes conn once op is blocked in the limiter
@@ -136,7 +136,7 @@ func closeWhileBlocked(t *testing.T, conn io.Closer, op func() (int, error), sto
 	done := make(chan ioResult, 1)
 	go func() {
 		n, err := op()
-		done <- ioResult{n, err}
+		done <- ioResult{n: n, err: err}
 	}()
 
 	time.Sleep(50 * time.Millisecond)
@@ -404,7 +404,7 @@ func TestConnWriteDeadlineEndsLimiterWait(t *testing.T) {
 			done := make(chan ioResult, 1)
 			go func() {
 				n, err := conn.Write(make([]byte, 8<<10)) // its grants wait 6s at 1 KiB/s
-				done <- ioResult{n, err}
+				done <- ioResult{n: n, err: err}
 			}()
 			select {
 			case res := <-done:
@@ -439,7 +439,7 @@ func TestConnReadDeadlineEndsLimiterWait(t *testing.T) {
 	done := make(chan ioResult, 1)
 	go func() {
 		n, err := conn.Read(make([]byte, 8<<10))
-		done <- ioResult{n, err}
+		done <- ioResult{n: n, err: err}
 	}()
 	time.Sleep(50 * time.Millisecond)
 	// Moving the deadline later must not end the wait.
@@ -578,7 +578,7 @@ func TestConnWaitContextStaysEnded(t *testing.T) {
 		res := make(chan ioResult, 1)
 		go func() {
 			n, err := conn.Write([]byte("x"))
-			res <- ioResult{n, err}
+			res <- ioResult{n: n, err: err}
 		}()
 		return res
 	}
@@ -647,7 +647,7 @@ func TestConnDerivedContextAbortThenClear(t *testing.T) {
 		res := make(chan ioResult, 1)
 		go func() {
 			n, err := conn.Write([]byte("x"))
-			res <- ioResult{n, err}
+			res <- ioResult{n: n, err: err}
 		}()
 		<-l.entered
 		_ = conn.SetWriteDeadline(time.Now().Add(-time.Second))
@@ -681,7 +681,7 @@ func TestConnAbortThenClearDeadline(t *testing.T) {
 		start := time.Now()
 		go func() {
 			n, err := conn.Write(make([]byte, 1024))
-			res <- ioResult{n, err}
+			res <- ioResult{n: n, err: err}
 		}()
 		time.Sleep(2 * time.Millisecond) // let it start waiting
 		_ = conn.SetWriteDeadline(time.Now().Add(-time.Second))
@@ -812,7 +812,7 @@ func TestConnDeadlineTimerReuse(t *testing.T) {
 		res := make(chan ioResult, 1)
 		go func() {
 			n, err := conn.Write(make([]byte, 1024))
-			res <- ioResult{n, err}
+			res <- ioResult{n: n, err: err}
 		}()
 		return res
 	}
@@ -917,7 +917,7 @@ func TestConnDeadlineMovedLater(t *testing.T) {
 	res := make(chan ioResult, 1)
 	go func() {
 		n, err := conn.Write(make([]byte, 1024))
-		res <- ioResult{n, err}
+		res <- ioResult{n: n, err: err}
 	}()
 	select {
 	case got := <-res:
@@ -979,7 +979,7 @@ func TestConnDeadlineAfterPeerClose(t *testing.T) {
 	res := make(chan ioResult, 1)
 	go func() {
 		n, err := conn.Write(make([]byte, 8<<10))
-		res <- ioResult{n, err}
+		res <- ioResult{n: n, err: err}
 	}()
 	time.Sleep(20 * time.Millisecond)
 	_ = server.Close()
@@ -1039,7 +1039,7 @@ func TestConnDropsRefundFromBeforeReset(t *testing.T) {
 	res := make(chan ioResult, 1)
 	go func() {
 		n, err := conn.Write(make([]byte, 4096))
-		res <- ioResult{n, err}
+		res <- ioResult{n: n, err: err}
 	}()
 	time.Sleep(20 * time.Millisecond)
 	r.Reset(1024)
@@ -1062,9 +1062,9 @@ func TestConnDropsRefundFromBeforeReset(t *testing.T) {
 // serves Reads from an endless stream of zeros.
 type recordingConn struct {
 	nopNetConn
-	mu     sync.Mutex
 	writes []int
 	reads  int64 // bytes handed to Reads
+	mu     sync.Mutex
 }
 
 func (c *recordingConn) Write(b []byte) (int, error) {
@@ -1178,8 +1178,8 @@ func TestReadTakesAGrant(t *testing.T) {
 	})
 }
 
-// A datagram connection is never split: each Write is sent and each Read
-// read whole, however long the limit makes it wait.
+// Datagram reads and writes preserve message boundaries even when the
+// limiter makes them wait.
 func TestDatagramConnKeepsMessagesWhole(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		inner := &recordingConn{}
@@ -1198,8 +1198,8 @@ func TestDatagramConnKeepsMessagesWhole(t *testing.T) {
 }
 
 type scriptedDatagramConn struct {
-	recordingConn
 	packets [][]byte
+	recordingConn
 }
 
 func (c *scriptedDatagramConn) Read(b []byte) (int, error) {
@@ -1336,9 +1336,9 @@ func TestDatagramSocketsDetected(t *testing.T) {
 // dataConn is a net.Conn that keeps the bytes written to it.
 type dataConn struct {
 	nopNetConn
-	mu   sync.Mutex
 	data []byte
 	runs []int // the size of each Write
+	mu   sync.Mutex
 }
 
 func (c *dataConn) Write(b []byte) (int, error) {
@@ -1382,7 +1382,7 @@ func TestCloseEndsQueuedWrite(t *testing.T) {
 		for range 2 {
 			go func() {
 				n, err := conn.Write(make([]byte, 5000))
-				results <- ioResult{n, err}
+				results <- ioResult{n: n, err: err}
 			}()
 		}
 		synctest.Wait()
@@ -1406,13 +1406,11 @@ func TestLostCreditQueuesAQuantum(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r := NewRate(100 << 10) // a 200 KiB burst and a 2000 B quantum
 				var taken atomic.Bool
-				hook := func(c *Rate) {
-					if c == r && taken.CompareAndSwap(false, true) {
+				r.hooks = &rateHooks{charging: func() {
+					if taken.CompareAndSwap(false, true) {
 						r.reserve(200 << 10) // another writer takes the credit
 					}
-				}
-				testHooks.charging.Store(&hook)
-				defer testHooks.charging.Store(nil)
+				}}
 				inner := &dataConn{}
 				conn := NewConn(inner, WithLimiter(wrap(r)))
 				if _, err := conn.Write(make([]byte, 64<<10)); err != nil {

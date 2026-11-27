@@ -12,40 +12,40 @@ import (
 	"time"
 )
 
-func BenchmarkConnWrite(b *testing.B) {
+func benchmarkConn(b *testing.B, run func(*testing.B, Limiter, []byte)) {
+	b.Helper()
 	for _, levels := range []int{1, 3, 5} {
 		b.Run(strconv.Itoa(levels), func(b *testing.B) {
-			rates := make([]*Rate, levels)
-			for i := range rates {
-				rates[i] = NewRate(benchLimit)
+			limits := make([]Limiter, levels)
+			for i := range limits {
+				limits[i] = NewRate(benchLimit)
 			}
-			c := NewConn(&nopNetConn{}, WithLimiter(NewHierarchy(limiters(rates...)...)))
-			defer func() { _ = c.Close() }()
-			buf := make([]byte, 32<<10)
 			b.ReportAllocs()
-			for b.Loop() {
-				_, _ = c.Write(buf)
-			}
+			run(b, NewHierarchy(limits...), make([]byte, 32<<10))
 		})
 	}
 }
 
+func BenchmarkConnWrite(b *testing.B) {
+	benchmarkConn(b, func(b *testing.B, l Limiter, buf []byte) {
+		b.Helper()
+		c := NewConn(&nopNetConn{}, WithLimiter(l))
+		defer func() { _ = c.Close() }()
+		for b.Loop() {
+			_, _ = c.Write(buf)
+		}
+	})
+}
+
 func BenchmarkConnRead(b *testing.B) {
-	for _, levels := range []int{1, 3, 5} {
-		b.Run(strconv.Itoa(levels), func(b *testing.B) {
-			rates := make([]*Rate, levels)
-			for i := range rates {
-				rates[i] = NewRate(benchLimit)
-			}
-			c := NewConn(&recordingConn{}, WithLimiter(NewHierarchy(limiters(rates...)...)))
-			defer func() { _ = c.Close() }()
-			buf := make([]byte, 32<<10)
-			b.ReportAllocs()
-			for b.Loop() {
-				_, _ = c.Read(buf)
-			}
-		})
-	}
+	benchmarkConn(b, func(b *testing.B, l Limiter, buf []byte) {
+		b.Helper()
+		c := NewConn(&recordingConn{}, WithLimiter(l))
+		defer func() { _ = c.Close() }()
+		for b.Loop() {
+			_, _ = c.Read(buf)
+		}
+	})
 }
 
 func BenchmarkCanceledWait(b *testing.B) {
@@ -366,25 +366,18 @@ func BenchmarkMeterWriteParallel(b *testing.B) {
 	_, _, _, tunnel := tree()
 	budget := NewBudget(Step{After: 1 << 62, Stop: true})
 	setWrite(tunnel, budget)
-	b.ReportAllocs()
-	b.RunParallel(func(pb *testing.PB) {
-		c, err := tunnel.Open(&nopNetConn{})
-		if err != nil {
-			b.Error(err)
-			return
-		}
-		defer func() { _ = c.Close() }()
-		buf := make([]byte, 512)
-		for pb.Next() {
-			_, _ = c.Write(buf)
-		}
-	})
+	benchmarkMeterWriteParallel(b, tunnel)
 }
 
 // BenchmarkMeterWriteParallelUnlimited is BenchmarkMeterWriteParallel
 // without the Budget.
 func BenchmarkMeterWriteParallelUnlimited(b *testing.B) {
 	_, _, _, tunnel := tree()
+	benchmarkMeterWriteParallel(b, tunnel)
+}
+
+func benchmarkMeterWriteParallel(b *testing.B, tunnel *Group) {
+	b.Helper()
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		c, err := tunnel.Open(&nopNetConn{})
