@@ -101,7 +101,7 @@ func TestNilRateSafety(t *testing.T) {
 	r.Reset(1)
 	r.Enable()
 	r.Disable()
-	// A nil Rate is an unlimited limiter, as documented on Rate.
+	// This call verifies that a nil *Rate implements Wait as an unlimited limiter.
 	//goland:noinspection GoMaybeNil
 	if err := r.Wait(bg, 1); err != nil {
 		t.Fatal(err)

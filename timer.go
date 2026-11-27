@@ -353,7 +353,7 @@ func (w *waitTimer) sleepOn(waitNs int64, g *stopper, done <-chan struct{}, chan
 // the waiter of a plain Wait, takes one at random.
 func (w *waitTimer) key() uint32 {
 	if w == nil {
-		return rand.Uint32() //nolint:gosec // spreads waiters over channels, no secret
+		return rand.Uint32() //nolint:gosec // The random value only distributes waiters over stop channels and needs no cryptographic guarantees.
 	}
 	return mix32(addrOf(w))
 }

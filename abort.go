@@ -102,7 +102,7 @@ func sameLink(a, b reflect.Value) bool {
 		// Boxing a function field copies its closure reference. Comparing
 		// these reflected references distinguishes captures at the same PC.
 		typ := reflect.TypeFor[any]()
-		return a.Convert(typ).Elem() == b.Convert(typ).Elem() //nolint:govet // compare the boxed closure references themselves
+		return a.Convert(typ).Elem() == b.Convert(typ).Elem() //nolint:govet // The boxed references distinguish closures that share a code pointer.
 	case reflect.Map:
 		return a.Pointer() == b.Pointer()
 	default:

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -827,8 +828,7 @@ func (g *Group) Open(c net.Conn, opts ...Option) (*Conn, error) {
 	if nilValue(c) {
 		return nil, ErrNilConn
 	}
-	o := mergeOptions(opts)
-	return open(g, o, func() (*Conn, error) { return newConn(c, o, g) })
+	return open(g, opts, func(o options) (*Conn, error) { return newConn(c, o, g) })
 }
 
 // OpenPacketConn is Open for a net.PacketConn, wrapped as NewPacketConn
@@ -837,8 +837,7 @@ func (g *Group) OpenPacketConn(c net.PacketConn, opts ...Option) (*PacketConn, e
 	if nilValue(c) {
 		return nil, ErrNilConn
 	}
-	o := mergeOptions(opts)
-	return open(g, o, func() (*PacketConn, error) { return newPacketConn(c, o, g) })
+	return open(g, opts, func(o options) (*PacketConn, error) { return newPacketConn(c, o, g) })
 }
 
 // OpenStream is Open for an io.ReadWriteCloser, wrapped as NewStream does.
@@ -846,8 +845,7 @@ func (g *Group) OpenStream(rwc io.ReadWriteCloser, opts ...Option) (*Stream, err
 	if nilValue(rwc) {
 		return nil, ErrNilConn
 	}
-	o := mergeOptions(opts)
-	return open(g, o, func() (*Stream, error) {
+	return open(g, opts, func(o options) (*Stream, error) {
 		s := &Stream{}
 		if err := s.init(rwc, rwc, rwc, withDatagram(o, rwc), g); err != nil {
 			return nil, err
@@ -858,23 +856,26 @@ func (g *Group) OpenStream(rwc io.ReadWriteCloser, opts ...Option) (*Stream, err
 
 // open wraps a connection in g, made by mk once g gave it a slot, which
 // it gives back when mk fails.
-func open[T any](g *Group, o options, mk func() (T, error)) (T, error) {
-	if err := g.acquireFor(o.ctx); err != nil {
+func open[T any](g *Group, opts []Option, mk func(options) (T, error)) (T, error) {
+	o := mergeOptions(opts)
+	if err := g.acquireFor(opts); err != nil {
 		var zero T
 		return zero, err
 	}
-	w, err := mk()
+	w, err := mk(o)
 	if err != nil {
 		g.Release()
 	}
 	return w, err
 }
 
-// acquireFor takes a slot for Open, waiting for it until ctx is done if
-// ctx is set.
-func (g *Group) acquireFor(ctx context.Context) error {
-	if ctx != nil {
-		return g.AcquireContext(ctx)
+// acquireFor takes a slot for Open, using the last WithWait that specifies
+// a context if the slot is unavailable.
+func (g *Group) acquireFor(opts []Option) error {
+	for _, o := range slices.Backward(opts) {
+		if o.ctx != nil {
+			return g.AcquireContext(o.ctx)
+		}
 	}
 	return g.Acquire()
 }

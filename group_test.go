@@ -398,9 +398,11 @@ func TestGroupOptions(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(bg, time.Minute)
 		defer cancel()
+		superseded, cancelSuperseded := context.WithCancel(bg)
+		cancelSuperseded()
 		opened := make(chan net.Conn)
 		go func() {
-			oc, err := g.Open(&recordingConn{}, WithWait(ctx))
+			oc, err := g.Open(&recordingConn{}, WithWait(superseded), WithWait(ctx), Option{})
 			if err != nil {
 				t.Error(err)
 			}

@@ -31,7 +31,7 @@ var (
 // connection or stream.
 type Option struct {
 	read, write Limiter
-	ctx         context.Context //nolint:containedctx // WithWait carries it to Open, which uses it once
+	ctx         context.Context //nolint:containedctx // WithWait carries the caller's context until Group.Open acquires a slot.
 	counters    []*Counter
 	limiters    bool
 	datagram    bool
@@ -83,7 +83,6 @@ type options struct {
 	counters    []*Counter
 	datagram    bool
 	drop        bool
-	ctx         context.Context //nolint:containedctx // the merged WithWait, for Open's wait
 }
 
 func mergeOptions(opts []Option) options {
@@ -95,9 +94,6 @@ func mergeOptions(opts []Option) options {
 		o.counters = append(o.counters, x.counters...)
 		o.datagram = o.datagram || x.datagram
 		o.drop = o.drop || x.drop
-		if x.ctx != nil {
-			o.ctx = x.ctx //nolint:fatcontext // the last WithWait replaces the others; nothing is derived
-		}
 	}
 	return o
 }
@@ -534,7 +530,7 @@ func (r *connReg) countLate(side *meterSide, n int64) {
 	defer m.accounts.Unlock()
 	side.final.Add(n)
 	for _, t := range r.late {
-		// detach records only addresses of counter and group tallies.
+		// detach records only non-nil addresses of counter and group tallies.
 		//goland:noinspection GoMaybeNil
 		if m.node != nil && t != &m.node.sum && t.countsAbove(m.node) {
 			continue // the late addition to the group already reaches this counter

@@ -1016,7 +1016,7 @@ func TestConnWallClockDeadline(t *testing.T) {
 	rc.write.cancel.timer.mu.Lock()
 	at := rc.write.cancel.timer.at
 	rc.write.cancel.timer.mu.Unlock()
-	if at.Round(0) == at { //nolint:staticcheck // == compares the monotonic reading, which Equal ignores
+	if at.Round(0) == at { //nolint:staticcheck // Time equality with == detects whether Round(0) stripped the monotonic reading.
 		t.Fatal("the limiter keeps a wall-clock deadline without a monotonic reading")
 	}
 	n, err := conn.Write(make([]byte, 1024))

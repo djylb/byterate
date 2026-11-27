@@ -76,18 +76,17 @@ func covers(size, creditNs, limit int64) bool {
 
 // u64 converts x, which the caller knows not to be negative, to a uint64.
 func u64(x int64) uint64 {
-	return uint64(x) //nolint:gosec // x >= 0 by the caller's contract
+	return uint64(x) //nolint:gosec // Callers guarantee x is nonnegative, so the conversion preserves its value.
 }
 
-// shardIndex returns key masked to the n shards of a set, n a power of two
-// small enough for a uint32, as pow2AtLeast makes them.
+// shardIndex returns key masked to the n shards of a set, n a power of two.
 func shardIndex(key uint32, n int) uint32 {
-	return key & uint32(n-1) //nolint:gosec // n <= 1<<31, a power of two
+	return key & uint32(n-1) //nolint:gosec // Only the low 32 bits of the mask can affect the 32-bit key.
 }
 
 // addrOf returns the address of p, to order or spread pointers by.
 func addrOf[T any](p *T) uintptr {
-	return uintptr(unsafe.Pointer(p)) //nolint:gosec // only the address is used, never dereferenced
+	return uintptr(unsafe.Pointer(p)) //nolint:gosec // Callers use the integer for ordering or hashing and never convert it back to a pointer.
 }
 
 // mix32 spreads the bits of x over 32 bits by Fibonacci hashing, for keys
