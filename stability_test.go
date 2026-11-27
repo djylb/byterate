@@ -157,12 +157,12 @@ func TestRefundWhileTemporarilyUnlimited(t *testing.T) {
 // Delay the first underlying setter after it has applied its deadline. A
 // second setter must not get between that update and the wrapper's update.
 type interleavedDeadlineConn struct {
+	deadlineReadConn
+	mu      sync.Mutex
+	last    time.Time
+	calls   int
 	release chan struct{}
 	entered chan struct{}
-	last    time.Time
-	deadlineReadConn
-	calls int
-	mu    sync.Mutex
 }
 
 func (c *interleavedDeadlineConn) SetReadDeadline(at time.Time) error {
@@ -299,8 +299,8 @@ func mallocs(n int, f func()) uint64 {
 func TestShortWaitMakesNoStopChannels(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
-		get  func(r *Rate)
 		name string
+		get  func(r *Rate)
 	}{
 		{name: "Wait", get: func(r *Rate) { _ = r.Wait(ctx, 1<<10) }},
 		{name: "hierarchical Wait", get: func(r *Rate) {

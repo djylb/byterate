@@ -59,28 +59,18 @@ func (e *TooManyConnsError) Group() *Group { return e.g }
 //
 // Acquire and Release take no lock: SetParent waits for those in progress in
 // the trees it changes, and they wait for it. Charges take no lock, and a
-// connection registers with its own Group alone, so opening and closing
-// connections in different Groups does not contend. A Group's Traffic adds
-// up those of its connections and of its children's Traffic when it is
-// read, so a read costs in proportion to the Groups and connections below.
+// connection registers its Meter with its own Group. The first Open on
+// a branch links that branch to its ancestors. Traffic reads hook charges
+// from the Group's Counter and sums Meters along linked branches.
 //
 // All methods are safe for concurrent use. The zero value is a root without
 // limits.
 type Group struct {
-	// Separate cache lines hold the settings read by charges and the slot
-	// counts written by Acquire and Release.
-	groupLinksLine
-	groupSlotsLine
-}
-
-type groupLinksLine struct {
+	// Charges read the links and tree version. Slot counts, updated by
+	// Acquire and Release below this Group, start on the next cache-line
+	// boundary. Each set of fields occupies a whole number of lines.
 	groupLinks
-	_ [(cacheLineSize - (unsafe.Sizeof(groupLinks{})+unsafe.Sizeof(atomic.Uint64{}))%cacheLineSize) % cacheLineSize]byte
-	// ver changes when the root's tree changes, invalidating cached levels.
-	ver atomic.Uint64
-}
-
-type groupSlotsLine struct {
+	_ [(cacheLineSize - unsafe.Sizeof(groupLinks{})%cacheLineSize) % cacheLineSize]byte
 	groupSlots
 	_      [(cacheLineSize - (unsafe.Sizeof(groupSlots{})+unsafe.Sizeof(atomic.Int64{}))%cacheLineSize) % cacheLineSize]byte
 	direct atomic.Int64 // slots acquired directly from this group
@@ -91,12 +81,16 @@ type groupLinks struct {
 	parent      atomic.Pointer[Group]
 	read, write atomic.Pointer[groupLimiter]
 	traffic     atomic.Pointer[Counter]
+	epoch       atomic.Uint64 // changed with the limiters
 	// The levels that the Group's connections are charged to, kept until
 	// the Group or an ancestor changes, so that charges walk no tree and
 	// allocate nothing.
-	cache atomic.Pointer[groupLevels]
+	cache atomic.Pointer[treeVersion]
 	nd    atomic.Pointer[groupNode] // made on first use
-	epoch atomic.Uint64             // changed with the limiters and the Counter
+	// ver, while the Group is a root, changes with the levels of any Group
+	// of its tree and when SetParent moves a Group out of it, for the
+	// connections opened in the tree to look whether their levels changed.
+	ver atomic.Uint64
 }
 
 // groupNode is the sum of a Group's traffic, which its parent's sum, its
@@ -105,9 +99,8 @@ type groupLinks struct {
 // counted in its parent's.
 type groupNode struct {
 	billing atomic.Pointer[Counter] // hook traffic, also before the first Traffic call
-	// up is the node of the parent, under cycleMu, which the sum is
-	// attached to; cleanup is set once the Group has a cleanup that
-	// detaches it when the Group is collected.
+	// up is the parent's node, under cycleMu, including for branches
+	// that have never opened a wrapper.
 	up *groupNode
 	// traffic is the Counter the node is attached to as the Group's
 	// Traffic, under cycleMu.
@@ -131,13 +124,13 @@ func (n *groupNode) within(a *groupNode) bool {
 
 // groupSlots are the fields of a Group that Acquire and Release write.
 type groupSlots struct {
-	waiters atomic.Pointer[slotQueue] // made by the first AcquireContext refused here
+	conns    atomic.Int64              // slots taken in the Group and its descendants
+	maxConns atomic.Int64              // 0 for no cap
+	waiters  atomic.Pointer[slotQueue] // made by the first AcquireContext refused here
 	// guard, while the Group is a root, keeps SetParent from changing its
 	// tree while Acquire or Release walk it, so that a moved Group takes
 	// its connections along exactly.
-	guard    treeGuard
-	conns    atomic.Int64 // slots taken in the Group and its descendants
-	maxConns atomic.Int64 // 0 for no cap
+	guard treeGuard
 }
 
 // groupLimiter holds a Limiter of a Group's own level.
@@ -150,7 +143,9 @@ func NewGroup(parent *Group) *Group {
 	g := &Group{}
 	if parent != nil {
 		g.parent.Store(parent)
-		g.adopt(parent, [2]int64{})
+		n := g.node()
+		n.up = parent.node()
+		g.orphanWhenDropped(n)
 	}
 	return g
 }
@@ -164,14 +159,29 @@ func (g *Group) node() *groupNode {
 	return g.nd.Load()
 }
 
-// adopt attaches g's sum to that of p, with tot its totals now, and makes
-// sure that g, once collected, takes it out again. cycleMu must be held,
-// unless g is not yet shared.
-func (g *Group) adopt(p *Group, tot [2]int64) {
-	n, up := g.node(), p.node()
-	up.sum.attach(n, tot)
-	n.up = up
-	g.orphanWhenDropped(n)
+// attachMeter connects only branches that have Open meters to the sum tree.
+// The first registration shares the slot guard with SetParent. Later opens
+// attach locally, since a move carries the entire sum to the new parent.
+func (g *Group) attachMeter(m *Meter) {
+	if m.node.sum.srcs.Load() == nil {
+		busy := g.enterTree()
+		defer leaveTree(busy)
+		g.linkMeterPath()
+	}
+	m.node.sum.attach(m, [2]int64{})
+}
+
+// linkMeterPath links fresh sums from the root down. Publishing a sum's
+// first source therefore implies that its path is linked. A caller holds
+// the tree guard or is moving the tree, so parents stay put.
+func (g *Group) linkMeterPath() {
+	n := g.node()
+	p := g.parent.Load()
+	if p == nil || n.sum.srcs.Load() != nil {
+		return
+	}
+	p.linkMeterPath()
+	p.node().sum.attach(n, [2]int64{})
 }
 
 // orphanWhenDropped makes sure that g, once collected, takes its node out
@@ -191,7 +201,7 @@ func (n *groupNode) orphan() {
 	cycleMu.Lock()
 	defer cycleMu.Unlock()
 	tot := n.sum.total()
-	if up := n.up; up != nil {
+	if up := n.up; up != nil && n.sum.srcs.Load() != nil {
 		up.sum.detach(n, tot)
 		n.up = nil
 	}
@@ -310,12 +320,19 @@ func (g *Group) SetParent(p *Group) error {
 	// starts the other. The ancestors in both chains count them all along.
 	nd := g.node()
 	tot := nd.sum.total()
-	if old != nil {
-		old.node().sum.detach(nd, tot)
-		nd.up = nil
+	if nd.sum.srcs.Load() != nil {
+		if old != nil {
+			old.node().sum.detach(nd, tot)
+		}
+		if p != nil {
+			p.linkMeterPath()
+			p.node().sum.attach(nd, tot)
+		}
 	}
+	nd.up = nil
 	if p != nil {
-		g.adopt(p, tot)
+		nd.up = p.node()
+		g.orphanWhenDropped(nd)
 	}
 	g.parent.Store(p)
 	// The connections below g watch the version of the tree they were in,
@@ -870,12 +887,12 @@ func (g *Group) acquireFor(ctx context.Context) error {
 // while the hook-style relays that charge Reads and Writes have no Meter and
 // count through the Counter views among these levels.
 type groupLevels struct {
+	chain       []groupStamp
+	read, write hierarchy
 	// The Limiters of the levels of each direction, from g up, without the
 	// view of g's sum: those of the wrappers opened in g, whose Meters
 	// count their bytes.
-	own         [2][]Limiter
-	chain       []groupStamp
-	read, write hierarchy
+	own [2][]Limiter
 }
 
 // groupStamp is a Group of a chain and its epoch when levels were built.
@@ -888,20 +905,47 @@ type groupStamp struct {
 // connections are charged to: the Limiters of that direction of g and each
 // ancestor, flattened, and the views of their Traffic.
 func (g *Group) hierarchy(write bool) *hierarchy {
-	c := g.levels()
+	c := g.versionedLevels().levels
 	if write {
 		return &c.write
 	}
 	return &c.read
 }
 
-// levels returns g's levels as they are now.
-func (g *Group) levels() *groupLevels {
-	c := g.cache.Load()
-	if c == nil || !c.current(g) {
-		c = g.build()
+// treeVersion publishes the root, its version and the levels observed there.
+type treeVersion struct {
+	root   *Group
+	levels *groupLevels
+	seen   uint64
+}
+
+func (v *treeVersion) stale() bool { return v.seen != v.root.ver.Load() }
+
+// versionedLevels uses the same snapshot for hooks and opened connections.
+// A change on another branch renews the version but keeps these levels
+// and any leases the connections hold against them.
+func (g *Group) versionedLevels() *treeVersion {
+	old := g.cache.Load()
+	if old != nil && !old.stale() {
+		return old
 	}
-	return c
+	for {
+		r := g.root()
+		ver := r.ver.Load()
+		var lv *groupLevels
+		if old != nil && old.levels.current(g) {
+			lv = old.levels
+		} else {
+			lv = g.build()
+		}
+		// A concurrent limit change makes this snapshot stale for the
+		// next charge. A change of root requires observing the new tree.
+		if g.root() == r {
+			v := &treeVersion{root: r, levels: lv, seen: ver}
+			g.cache.Store(v)
+			return v
+		}
+	}
 }
 
 // current reports whether c was built from g and its ancestors as they are.
@@ -916,9 +960,7 @@ func (c *groupLevels) current(g *Group) bool {
 	return a == nil
 }
 
-// build builds g's levels and keeps them in its cache. It takes no lock: a
-// chain that SetParent changes while it is read is not current, which the
-// next charge sees, so it builds them again.
+// build collects g's levels from its current chain.
 func (g *Group) build() *groupLevels {
 	c := &groupLevels{}
 	for a := g; a != nil; a = a.parent.Load() {
@@ -935,7 +977,6 @@ func (g *Group) build() *groupLevels {
 	c.write.write = true
 	c.read.prepareBuffers()
 	c.write.prepareBuffers()
-	g.cache.Store(c)
 	return c
 }
 

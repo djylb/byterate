@@ -200,7 +200,13 @@ func TestDroppedGroupLeavesParent(t *testing.T) {
 	root := NewGroup(nil)
 	func() {
 		g := NewGroup(root)
-		_ = g.Writes().Charge(5)
+		c, err := g.Open(&nopNetConn{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = c.Write(make([]byte, 2))
+		_ = c.Close()
+		_ = g.Writes().Charge(3)
 	}()
 	deadline := time.Now().Add(10 * time.Second)
 	for root.node().sum.nsrc.Load() != 0 {

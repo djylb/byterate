@@ -42,8 +42,8 @@ type noteShard struct {
 // noteList is a list of notifies under mu; open says that the gate opened,
 // after which nothing joins it.
 type noteList struct {
-	head *pendingNotify
 	mu   sync.Mutex
+	head *pendingNotify
 	open bool
 }
 

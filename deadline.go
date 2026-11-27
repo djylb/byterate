@@ -32,8 +32,8 @@ type waitGen struct {
 // Budget, which the end of the generation advances, for TryRead to return
 // the error of Close or the deadline.
 type genNotes struct {
-	list  []*pendingNotify
 	mu    sync.Mutex
+	list  []*pendingNotify
 	ended bool
 }
 
@@ -173,10 +173,11 @@ func (g *waitGen) cause() error {
 // deadline that has passed and is moved later or cleared starts a new
 // generation, as net.Pipe does, and waits on the old one stay ended.
 type waitCancel struct {
-	gen    atomic.Pointer[waitGen] // nil until init
-	timer  *deadlineTimer          // made by the first deadline in the future, then reused
+	gen atomic.Pointer[waitGen] // nil until init
+
 	mu     sync.Mutex
-	closed bool // the connection is closed
+	closed bool           // the connection is closed
+	timer  *deadlineTimer // made by the first deadline in the future, then reused
 }
 
 // deadlineTimer ends a generation at its deadline. It refers to the
@@ -184,11 +185,11 @@ type waitCancel struct {
 // deadline moved later, as servers do before every read, leaves the runtime
 // timer alone: it fires at the earlier time and sets itself again.
 type deadlineTimer struct {
+	mu      sync.Mutex
+	t       *time.Timer
+	gen     *waitGen  // the generation to end
 	at      time.Time // the deadline, zero for none
 	firesAt time.Time // the deadline t is set for, zero once it has fired
-	t       *time.Timer
-	gen     *waitGen // the generation to end
-	mu      sync.Mutex
 }
 
 func newDeadlineTimer(g *waitGen, at time.Time, d time.Duration) *deadlineTimer {

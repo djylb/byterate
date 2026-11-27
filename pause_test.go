@@ -98,9 +98,9 @@ func TestPauseEndsWithCtxAndStop(t *testing.T) {
 // Reset, SetUsed, SetExpiry and the expiry itself wake the waits too.
 func TestPauseWokenByChanges(t *testing.T) {
 	for _, tc := range []struct {
-		want   error
-		change func(b *Budget)
 		name   string
+		change func(b *Budget)
+		want   error
 	}{
 		{name: "Reset", change: func(b *Budget) { b.Reset() }, want: nil},
 		{name: "SetUsed", change: func(b *Budget) { b.SetUsed(1) }, want: nil},

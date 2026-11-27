@@ -18,9 +18,9 @@ import (
 )
 
 type scriptedConn struct {
-	writeErr error
 	readBuf  []byte
 	writeN   int
+	writeErr error
 }
 
 func (c *scriptedConn) Read(b []byte) (int, error) {
@@ -125,8 +125,8 @@ func (l *plainLimiter) Charge(n int64) error {
 }
 
 type ioResult struct {
-	err error
 	n   int
+	err error
 }
 
 // closeWhileBlocked starts op, closes conn once op is blocked in the limiter
@@ -1062,9 +1062,9 @@ func TestConnDropsRefundFromBeforeReset(t *testing.T) {
 // serves Reads from an endless stream of zeros.
 type recordingConn struct {
 	nopNetConn
+	mu     sync.Mutex
 	writes []int
 	reads  int64 // bytes handed to Reads
-	mu     sync.Mutex
 }
 
 func (c *recordingConn) Write(b []byte) (int, error) {
@@ -1198,8 +1198,8 @@ func TestDatagramConnKeepsMessagesWhole(t *testing.T) {
 }
 
 type scriptedDatagramConn struct {
-	packets [][]byte
 	recordingConn
+	packets [][]byte
 }
 
 func (c *scriptedDatagramConn) Read(b []byte) (int, error) {
@@ -1336,9 +1336,9 @@ func TestDatagramSocketsDetected(t *testing.T) {
 // dataConn is a net.Conn that keeps the bytes written to it.
 type dataConn struct {
 	nopNetConn
+	mu   sync.Mutex
 	data []byte
 	runs []int // the size of each Write
-	mu   sync.Mutex
 }
 
 func (c *dataConn) Write(b []byte) (int, error) {

@@ -13,13 +13,11 @@ import (
 // one generation they loaded, and one that an Enable retired keeps its
 // effects to itself.
 //
-// Charges update debt and counters on separate cache lines from the stop signal.
+// The stop signal occupies the first cache line. Debt and byte counters
+// start on the next line and occupy a whole number of lines.
 type generation struct {
-	debtLine
-	stopLine
-}
-
-type debtLine struct {
+	generationRead
+	_ [(cacheLineSize - unsafe.Sizeof(generationRead{})%cacheLineSize) % cacheLineSize]byte
 	generationWrite
 	_ [(cacheLineSize - unsafe.Sizeof(generationWrite{})%cacheLineSize) % cacheLineSize]byte
 }
@@ -32,9 +30,9 @@ type generationWrite struct {
 // Each unit has its own timestamp, so an obsolete charge or refund CAS
 // cannot modify a timestamp that a limit change converted to another unit.
 type debtUnit struct {
-	next atomic.Pointer[debtUnit]
 	at   atomic.Int64
 	rate int64
+	next atomic.Pointer[debtUnit]
 }
 type arrivalTime struct {
 	current atomic.Pointer[debtUnit]
@@ -60,10 +58,9 @@ func (t *arrivalTime) snapshot() (*debtUnit, int64) {
 }
 func (t *arrivalTime) Load() int64 { _, n := t.snapshot(); return n }
 
-// stopLine isolates the generation's wait signal from updates to its debt.
-type stopLine struct {
+// generationRead are the fields of a generation that every charge reads.
+type generationRead struct {
 	stopper
-	_ [cacheLineSize - unsafe.Sizeof(stopper{})]byte
 }
 
 // stopper is a set of channels that close once, waking every waiter at
@@ -91,9 +88,9 @@ func (g *generation) stops() *stopper {
 // is made, the Rate is shared, and a set sized for the processors replaces
 // it, keeping the small one for Disable to close.
 type stopSet struct {
-	prev   *stopSet                   // the set this one replaced, still to close
 	shards []atomic.Pointer[stopChan] // a power of two of them
 	made   atomic.Int32               // channels made in shards
+	prev   *stopSet                   // the set this one replaced, still to close
 }
 
 // initialStopShards is the size of a generation's first stop set.

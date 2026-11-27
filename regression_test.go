@@ -1127,8 +1127,8 @@ func TestRemovingOuterStepNotifiesReader(t *testing.T) {
 
 type overlappingCharges struct {
 	Limiter
-	entered, release chan struct{}
 	block            atomic.Bool
+	entered, release chan struct{}
 }
 
 func (l *overlappingCharges) Charge(n int64) error {

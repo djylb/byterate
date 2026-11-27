@@ -89,7 +89,11 @@ func (sh *srcShard) sum(kids []kid) ([2]int64, []kid) {
 	v := sh.kept
 	add := func(s source, e *srcEntry) {
 		if n, ok := s.(*groupNode); ok {
-			kids = append(kids, kid{n: n, base: e.base})
+			// Hook charges are already on the observing Counter. A node
+			// without meter sources has never contributed any other bytes.
+			if n.sum.srcs.Load() != nil {
+				kids = append(kids, kid{n: n, base: e.base})
+			}
 			return
 		}
 		v = addCounted(v, s, e)
@@ -270,6 +274,12 @@ func (t *tally) sourced() ([2]int64, bool) {
 func (t *tally) attach(s source, tot [2]int64) {
 	sh := t.lock(s)
 	defer sh.mu.Unlock()
+	// Group links have one topology owner. Concurrent first Opens in a
+	// branch can establish the same link. Meter attachments have owners
+	// of their own and each takes a reference.
+	if _, group := s.(*groupNode); group && sh.has(s, tot) {
+		return
+	}
 	if sh.put(s, srcEntry{base: tot, refs: 1}) {
 		t.nsrc.Add(1)
 	}

@@ -20,13 +20,13 @@ var ErrBudgetExhausted = errors.New("byterate: budget exhausted")
 // Step is a step of a Budget: what applies once the bytes used in the period
 // reach After.
 type Step struct {
+	// After is the number of bytes used in the period from which the step
+	// applies.
+	After int64
 	// Limit, if set, is charged for the bytes of the step on top of the
 	// other limits, so that it sets their pace, such as a slower Rate. A
 	// step with Stop or Pause needs none, and charges none given.
 	Limit Limiter
-	// After is the number of bytes used in the period from which the step
-	// applies.
-	After int64
 	// Stop ends the period's traffic: from After on, the Budget refuses all
 	// bytes with ErrBudgetExhausted, which ends the connection reads and
 	// writes charged to it, and steps after it never apply. A step with
@@ -73,18 +73,21 @@ type Step struct {
 // All methods are safe for concurrent use and on a nil *Budget, which never
 // limits. The zero value only counts until SetSteps.
 type Budget struct {
-	buffers hierarchyBuffers // receipts of nested step limits
 	// The period: Reset and SetUsed start a new one, which voids the
 	// refunds and leases of the earlier ones.
-	cur          atomic.Pointer[budgetPeriod]
-	expiry       atomic.Pointer[budgetExpiry]
-	steps        atomic.Pointer[budgetSteps]
-	pause        atomic.Pointer[pauseGate] // made by the first paused charge
-	onStep       atomic.Pointer[func(step int, used int64)]
-	clock        atomic.Pointer[clockBox] // SetClock's, nil for the monotonic clock
-	timer        *time.Timer              // reclaims leases at expiry, under lessees.mu
-	afterExpiry  map[*expiryFunc]struct{} // protected by lessees.mu
-	lessees      lessees
+	cur    atomic.Pointer[budgetPeriod]
+	expiry atomic.Pointer[budgetExpiry]
+	steps  atomic.Pointer[budgetSteps]
+	pause  atomic.Pointer[pauseGate] // made by the first paused charge
+	onStep atomic.Pointer[func(step int, used int64)]
+	clock  atomic.Pointer[clockBox] // SetClock's, nil for the monotonic clock
+	// The wrappers' leases, whose unused bytes Used leaves out, and,
+	// under its mu, the timer that takes them back at the expiry.
+	buffers hierarchyBuffers // receipts of nested step limits
+	lessees lessees
+	timer   *time.Timer
+	// AfterExpiry's funcs, under lessees.mu, and their number.
+	afterExpiry  map[*expiryFunc]struct{}
 	nAfterExpiry atomic.Int64
 }
 
@@ -819,9 +822,9 @@ func expiryPassed(e *budgetExpiry, c *clockBox) bool {
 // targets. A pending child occupies its position before calling the limiter.
 // A simultaneous Refund leaves the child's share there until it completes.
 type historySegment struct {
-	targets     chargeTargets
 	first, last uint64
 	bytes, owed int64
+	targets     chargeTargets
 	pending     bool
 }
 
@@ -884,13 +887,13 @@ func (rc *receipt) recordRun(index int, from mark) {
 // in one CAS. Slots are reused once all readers of that snapshot finish.
 type ledgerState struct {
 	next       *ledgerState
-	runs       []historySegment
-	entries    []entry // backing storage for this snapshot's supplementary charges
 	refs       atomic.Int64
 	balance    int64
 	confirmed  int64
 	refundable int64 // ordinary Limiter charges, separate from outstanding leases and grants
 	serial     uint64
+	runs       []historySegment
+	entries    []entry // backing storage for this snapshot's supplementary charges
 }
 type periodUsage struct {
 	current atomic.Pointer[ledgerState]

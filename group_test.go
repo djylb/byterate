@@ -550,12 +550,12 @@ func TestGroupChangesRebuildOnlyBelow(t *testing.T) {
 	root, user, _, tunnel := tree()
 	other := NewGroup(root)
 	_ = tunnel.Writes().Charge(1)
-	built := tunnel.cache.Load()
+	built := tunnel.cache.Load().levels
 	setWrite(other, NewRate(1000))
 	_ = other.SetTraffic(nil)
 	_ = root.SetTraffic(nil) // Traffic is not among the levels
 	_ = tunnel.Writes().Charge(1)
-	if tunnel.cache.Load() != built {
+	if tunnel.cache.Load().levels != built {
 		t.Fatal("a change to an unrelated Group, or to a Traffic, rebuilt the levels")
 	}
 	for _, change := range []func(){
@@ -566,10 +566,10 @@ func TestGroupChangesRebuildOnlyBelow(t *testing.T) {
 	} {
 		change()
 		_ = tunnel.Writes().Charge(1)
-		if tunnel.cache.Load() == built {
+		if tunnel.cache.Load().levels == built {
 			t.Fatal("a change to an ancestor left the levels as they were")
 		}
-		built = tunnel.cache.Load()
+		built = tunnel.cache.Load().levels
 	}
 }
 
@@ -740,4 +740,141 @@ func TestGroupReleaseWithoutAcquirePanics(t *testing.T) {
 		}
 	}()
 	root.Release()
+}
+
+// Compare the per-ancestor hook ledger with the recursive Meter totals for
+// identical transfers, including a refund, a move and a Counter replacement.
+func TestGroupHookSamplesMatchOpenMeters(t *testing.T) {
+	var roots, branches, leaves [2]*Group
+	var counters [2][4]*Counter
+	var clock fakeClock
+	for i := range roots {
+		roots[i] = NewGroup(nil)
+		branches[i] = NewGroup(roots[i])
+		leaves[i] = NewGroup(branches[i])
+		counters[i] = [4]*Counter{roots[i].Traffic(), branches[i].Traffic(), leaves[i].Traffic()}
+		for _, c := range counters[i][:3] {
+			c.SetClock(&clock)
+			c.Sample()
+		}
+	}
+	cn, err := leaves[1].Open(&nopNetConn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cn.Close() })
+	for round := 1; round <= 4; round++ {
+		switch round {
+		case 2:
+			for i, leaf := range leaves {
+				if err = leaf.SetParent(roots[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		case 3:
+			for i, root := range roots {
+				c := &Counter{}
+				if err = root.SetTraffic(c); err != nil {
+					t.Fatal(err)
+				}
+				counters[i][3] = c
+				c.SetClock(&clock)
+				c.Sample()
+			}
+		}
+		buf := make([]byte, 13*round)
+		if err = leaves[0].Reads().Charge(int64(len(buf))); err != nil {
+			t.Fatal(err)
+		}
+		if err = leaves[0].Writes().Charge(int64(len(buf) + 5)); err != nil {
+			t.Fatal(err)
+		}
+		leaves[0].Writes().Refund(5)
+		if _, err = cn.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = cn.Write(buf); err != nil {
+			t.Fatal(err)
+		}
+		clock.advance(time.Second)
+		for j, hook := range counters[0] {
+			if hook == nil {
+				continue
+			}
+			meter := counters[1][j]
+			hook.Sample()
+			meter.Sample()
+			hr, hw := hook.Total()
+			mr, mw := meter.Total()
+			hs, ht := hook.Throughput()
+			ms, mt := meter.Throughput()
+			if hr != mr || hw != mw || hs != ms || ht != mt {
+				t.Fatalf("round %d counter %d: hook (%d,%d; %d,%d/s), meters (%d,%d; %d,%d/s)",
+					round, j, hr, hw, hs, ht, mr, mw, ms, mt)
+			}
+		}
+	}
+	if roots[0].node().sum.srcs.Load() != nil {
+		t.Fatal("sampling hook-only traffic registered child sums")
+	}
+}
+
+// Concurrent first Opens in a hook-only branch link it exactly once.
+// Both kinds of traffic remain visible through the Counter obtained before
+// the first Open, including the sample that spans all those completions.
+func TestGroupConcurrentHookAndMeterSamples(t *testing.T) {
+	root, _, _, leaf := tree()
+	c := root.Traffic()
+	var clock fakeClock
+	c.SetClock(&clock)
+	c.Sample()
+	const workers, rounds = 8, 32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			<-start
+			conn, err := leaf.Open(&nopNetConn{})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			var buf [3]byte
+			for range rounds {
+				if _, err = conn.Write(buf[:]); err != nil {
+					t.Error(err)
+					return
+				}
+				if err = leaf.Reads().Charge(2); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	for range 2 {
+		wg.Go(func() {
+			<-start
+			var prevR, prevW int64
+			for range rounds {
+				c.Sample()
+				r, w := c.Total()
+				if r < prevR || w < prevW || r > 2*workers*rounds || w > 3*workers*rounds {
+					t.Errorf("totals changed from (%d,%d) to (%d,%d)", prevR, prevW, r, w)
+					return
+				}
+				prevR, prevW = r, w
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	clock.advance(time.Second)
+	c.Sample()
+	r, w := c.Total()
+	rs, ws := c.Throughput()
+	if r != 2*workers*rounds || w != 3*workers*rounds || r != rs || w != ws {
+		t.Fatalf("total (%d,%d), first interval (%d,%d/s)", r, w, rs, ws)
+	}
 }

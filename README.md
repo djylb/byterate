@@ -487,10 +487,12 @@ records bytes already transferred. The wrappers use `Ready` to size each
 A read or write on the fast path costs an atomic load and an uncontended
 atomic add on the connection's own cache line; it reads no clock and writes
 nothing that other connections share, so it does not slow down with the
-number of processors. A Counter or Group adds up its Meters when read, at a
-cost per attached connection, and a Group those of its children; opening and
-closing a connection registers it with its own Group alone, so connections
-of different Groups open and close without contending.
+number of processors. Each group's `Traffic()` already includes charges to
+its descendant groups' `Reads()` and `Writes()`. Sampling a hook-only tree
+reads that counter directly, regardless of the number of descendants.
+The first `Open` on a branch links it to the ancestor sums. A sample also
+visits those linked branches and reads their attached connection Meters.
+Each connection registers its Meter with its own Group.
 
 Lease admissions and refills use atomics. Configuration changes revoke idle credit.
 Uncharged completions racing with close post their final byte counts to

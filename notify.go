@@ -38,8 +38,8 @@ type readGrant struct {
 }
 type readCheck struct {
 	lv   *level
-	path *changeSignal
 	n    int64
+	path *changeSignal
 }
 type recordReadChecks struct{}
 

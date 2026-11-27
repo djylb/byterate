@@ -23,12 +23,9 @@ type window struct {
 	startAt int64      // when it began
 }
 
-// roll closes the open window, if now is past it, at totals, and opens the
-// one that holds now. w.mu must be held.
+// roll starts a window or closes the expired window at totals and opens
+// the one that holds now. w.mu must be held.
 func (w *window) roll(now int64, totals [2]int64) {
-	if w.sampled && now < w.end {
-		return
-	}
 	m := now % sampleIntervalNs
 	if m < 0 {
 		m += sampleIntervalNs

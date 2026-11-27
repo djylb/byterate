@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -391,4 +392,59 @@ func benchmarkMeterWriteParallel(b *testing.B, tunnel *Group) {
 			_, _ = c.Write(buf)
 		}
 	})
+}
+
+// BenchmarkHookConn measures established connections charged through a leaf's
+// public hooks. Connection setup and slot acquisition are outside the loop.
+func BenchmarkHookConn(b *testing.B) {
+	_, _, _, leaf := tree()
+	if err := leaf.Acquire(); err != nil {
+		b.Fatal(err)
+	}
+	defer leaf.Release()
+	for _, name := range []string{"raw", "read", "write"} {
+		b.Run(name, func(b *testing.B) {
+			var conn net.Conn = &nopNetConn{}
+			if name != "raw" {
+				conn = NewConn(conn, WithLimiters(leaf.Reads(), leaf.Writes()))
+			}
+			defer func() { _ = conn.Close() }()
+			buf := make([]byte, 1500)
+			transfer := conn.Write
+			if name == "read" {
+				transfer = conn.Read
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if n, err := transfer(buf); n != len(buf) || err != nil {
+					b.Fatalf("transferred %d bytes: %v", n, err)
+				}
+			}
+		})
+	}
+}
+
+// One sample per interval over a hook-only tree of varying width.
+func BenchmarkGroupHookSample(b *testing.B) {
+	for _, width := range []int{1, 256} {
+		b.Run(strconv.Itoa(width), func(b *testing.B) {
+			root := NewGroup(nil)
+			leaves := make([]*Group, width)
+			for i := range leaves {
+				leaves[i] = NewGroup(root)
+				if err := leaves[i].Writes().Charge(1500); err != nil {
+					b.Fatal(err)
+				}
+			}
+			c := root.Traffic()
+			var clock fakeClock
+			c.SetClock(&clock)
+			b.ReportAllocs()
+			for b.Loop() {
+				clock.advance(time.Second)
+				c.Sample()
+			}
+			runtime.KeepAlive(leaves)
+		})
+	}
 }

@@ -35,8 +35,8 @@ func TestWriteReceiptRefundsEveryLevel(t *testing.T) {
 }
 
 type changingWriteConn struct {
-	change func()
 	scriptedConn
+	change func()
 }
 
 func (c *changingWriteConn) Write([]byte) (int, error) {
@@ -278,23 +278,22 @@ func TestDisableWakesEveryWaiter(t *testing.T) {
 			wg.Go(func() { _ = r.Wait(bg, 1000) })
 		}
 		synctest.Wait()
+		// Waiters keep the channel of the set they entered. The last
+		// arrival can grow a full set while all other waiters still use it.
+		set := genOf(r).stop.Load()
 		used := 0
-		for i := range genOf(r).stop.Load().shards {
-			if genOf(r).stop.Load().shards[i].Load() != nil {
-				used++
-			}
-		}
-		if used < 2 {
-			t.Fatalf("400 waiters share %d channel(s)", used)
-		}
-		// The first waiters took the channels of the small first set, which
-		// Disable must close too once a larger set has replaced it.
-		if set := genOf(r).stop.Load(); sharedStopShards() > initialStopShards && set.prev == nil {
-			t.Fatalf("stop set of %d channels did not grow for 400 waiters", len(set.shards))
+		for s := set; s != nil; s = s.prev {
+			used += int(s.made.Load())
 		}
 		start := time.Now()
 		r.Disable()
 		wg.Wait()
+		if used < 2 {
+			t.Fatalf("400 waiters share %d channel(s)", used)
+		}
+		if sharedStopShards() > initialStopShards && set.prev == nil {
+			t.Fatalf("stop set of %d channels did not grow for 400 waiters", len(set.shards))
+		}
 		if elapsed := time.Since(start); elapsed != 0 {
 			t.Fatalf("Disable woke the waiters after %v, want at once", elapsed)
 		}

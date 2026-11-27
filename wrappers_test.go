@@ -17,8 +17,8 @@ import (
 // socket would make with sendfile or splice.
 type copyConn struct {
 	nopNetConn
-	chunks []int64
 	got    bytes.Buffer
+	chunks []int64
 	writes int
 }
 
@@ -86,8 +86,8 @@ func TestReadFromUsesWriteForCustomSink(t *testing.T) {
 // A custom ReaderFrom may keep the source it is given. It only gets
 // access through the wrapper and all bytes it consumes are counted.
 type retainingSink struct {
-	source io.Reader
 	copyConn
+	source io.Reader
 }
 
 func (w *retainingSink) ReadFrom(r io.Reader) (int64, error) {

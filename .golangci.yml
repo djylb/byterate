@@ -56,11 +56,6 @@ linters:
   settings:
     govet:
       enable-all: true
-      disable:
-        # Checked on its own, as fieldalignment; what remains are
-        # pointer-byte reports, for which fields keep their order of
-        # meaning.
-        - fieldalignment
     exhaustive:
       default-signifies-exhaustive: true
     nolintlint:
@@ -68,6 +63,10 @@ linters:
       require-specific: true
   exclusions:
     rules:
+      # Keep fields in semantic order when a rearrangement only shortens
+      # the GC pointer prefix. Size reductions still get reported.
+      - linters: [govet]
+        text: 'fieldalignment: .*leading bytes of pointer data'
       # Tests build errors in place, repeat their case names and unpack
       # fixtures they partly ignore; they open files and run the test
       # binary by path.

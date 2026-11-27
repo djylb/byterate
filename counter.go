@@ -237,7 +237,9 @@ func (c *Counter) now() int64 {
 func (c *Counter) throughput(now int64) [2]int64 {
 	c.meter.mu.Lock()
 	defer c.meter.mu.Unlock()
-	c.meter.roll(now, c.total())
+	if !c.meter.sampled || now >= c.meter.end {
+		c.meter.roll(now, c.total())
+	}
 	return c.meter.last()
 }
 
@@ -246,8 +248,8 @@ func (c *Counter) throughput(now int64) [2]int64 {
 // Counter shared by many connections costs their reads and writes nothing.
 // The bytes m counted before stay out of c. Detach ends it, keeping the
 // bytes in c. A Meter contributes once until its last attachment ends.
-// Attach returns ErrCounterOverlap if c is the Traffic of the wrapper's
-// Group or an ancestor, since c already counts m.
+// If c is the Traffic of the wrapper's Group or an ancestor, Attach
+// returns ErrCounterOverlap and leaves the attachment count unchanged.
 func (c *Counter) Attach(m *Meter) error {
 	if c == nil || m == nil {
 		return nil

@@ -6,8 +6,8 @@ import "sync/atomic"
 // another slot, growing the list only at a new peak of simultaneous use.
 type bufferSlot[T any] struct {
 	next  *bufferSlot[T]
-	items []T
 	busy  atomic.Bool
+	items []T
 }
 type bufferList[T any] struct{ head atomic.Pointer[bufferSlot[T]] }
 
@@ -56,14 +56,15 @@ func (o *overflow[T]) release() {
 // must check first. Its type tells a Rate's charge from a Budget's and from
 // that of any other Limiter, which takes a plain Refund.
 type entry struct {
-	l        Limiter       // the Rate, Budget, Counter view or other Limiter charged
-	src      *level        // identity for a possibly uncomparable custom Limiter
-	gen      *generation   // a Rate's generation charged, which an Enable since voids
-	per      *budgetPeriod // a Budget's period charged, which a Reset since ends
-	id       uint64        // position of this budget admission in its period's history
-	aux      uint64        // 1 if the Rate charge added debt
-	laneRate int64
+	src *level        // identity for a possibly uncomparable custom Limiter
+	l   Limiter       // the Rate, Budget, Counter view or other Limiter charged
+	gen *generation   // a Rate's generation charged, which an Enable since voids
+	id  uint64        // position of this budget admission in its period's history
+	per *budgetPeriod // a Budget's period charged, which a Reset since ends
+	// A Rate's charge: 1 if it added debt rather than only being metered.
 	held     bool // budget usage or counter traffic awaiting completion
+	aux      uint64
+	laneRate int64
 }
 
 // receipt records the charges of one transfer, of the same size on every
@@ -72,10 +73,10 @@ type entry struct {
 // more in extra. views are the Counter views of a hierarchy that counted the
 // transfer, kept as their slice so that they take no entries.
 type receipt struct {
-	extra overflow[entry]
-	views []level
 	fixed [8]entry
+	extra overflow[entry]
 	n     int
+	views []level
 	// held marks a write's grant, charged before the bytes pass: its
 	// Budgets leave OnStep until settle tells them what passed.
 	held bool

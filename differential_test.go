@@ -79,8 +79,8 @@ func errStr(err error) string {
 }
 
 var differentialScenarios = []struct {
-	run  func(r *diffRecorder)
 	name string
+	run  func(r *diffRecorder)
 }{
 	{name: "rate gcra", run: func(r *diffRecorder) {
 		rt := NewRate(1000)
@@ -209,8 +209,8 @@ var differentialScenarios = []struct {
 		_ = tun.Reads().Charge(300)
 		logGroups := func(what string) {
 			for _, g := range []struct {
-				g *Group
 				n string
+				g *Group
 			}{{n: "root", g: root}, {n: "user", g: user}, {n: "tun", g: tun}, {n: "other", g: other}} {
 				rd, wr := g.g.Traffic().Total()
 				r.logf("%s %s: traffic %d/%d conns %d", what, g.n, rd, wr, g.g.Conns())

@@ -102,7 +102,7 @@ func TestNilRateSafety(t *testing.T) {
 	r.Enable()
 	r.Disable()
 	// A nil Rate is an unlimited limiter, as documented on Rate.
-	//noinspection GoMaybeNil
+	//goland:noinspection GoMaybeNil
 	if err := r.Wait(bg, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -443,16 +443,16 @@ func TestLayoutFillsCacheLines(t *testing.T) {
 	if got, want := unsafe.Sizeof(g), debtSpan+cacheLineSize; got != want {
 		t.Errorf("generation is %d bytes, want %d", got, want)
 	}
-	if got := unsafe.Offsetof(g.stopper); got != debtSpan {
-		t.Errorf("generation.stopper at offset %d, want %d", got, debtSpan)
+	if got := unsafe.Offsetof(g.tat); got != cacheLineSize {
+		t.Errorf("generation.tat at offset %d, want %d", got, cacheLineSize)
 	}
 	var gr Group
-	linksSpan := span(unsafe.Sizeof(groupLinks{}) + unsafe.Sizeof(gr.ver))
+	linksSpan := span(unsafe.Sizeof(groupLinks{}))
 	slotsSpan := span(unsafe.Sizeof(groupSlots{}) + unsafe.Sizeof(gr.direct))
 	if got, want := unsafe.Sizeof(gr), linksSpan+slotsSpan; got != want {
 		t.Errorf("Group is %d bytes, want %d", got, want)
 	}
-	if got := unsafe.Offsetof(gr.groupSlotsLine); got != linksSpan {
+	if got := unsafe.Offsetof(gr.groupSlots); got != linksSpan {
 		t.Errorf("Group slots at offset %d, want %d", got, linksSpan)
 	}
 }

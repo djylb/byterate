@@ -293,6 +293,9 @@ func requeue(size, q int64) (int64, bool) {
 // in, nil for one per wait; v's switchCh, when closed, ends the wait with
 // errSwitched.
 func (v *levels) ready(ctx context.Context, t *waitTimer, size int64, whole, bound bool) (int64, error) {
+	if len(v.lv) == 0 {
+		return size, nil // only accounting
+	}
 	// The other levels first, so that one refusing, such as an exhausted
 	// Budget, does so before the Rates make the caller wait.
 	size, err := v.readyOthers(ctx, t, size, whole, bound)
@@ -397,6 +400,10 @@ func (v *levels) charge(n int64) error { return v.chargeFlow(n, nil, nil) }
 // chargeFlow is charge for the flow f, as target.chargeFlow.
 func (v *levels) chargeFlow(n int64, f *waitTimer, rc *receipt) error {
 	rc.useBuffer(v.buffers)
+	if len(v.lv) == 0 {
+		v.count(n, rc)
+		return nil
+	}
 	now := nowNs()
 	lane, noted := false, f == nil
 	var first error
@@ -512,6 +519,10 @@ func cutOf(whole bool) cut {
 // for whole charges to Rates alone.
 func (v *levels) wait(ctx context.Context, t *waitTimer, size int64, c cut, rc *receipt) (int64, error) {
 	rc.useBuffer(v.buffers)
+	if len(v.lv) == 0 {
+		v.count(size, rc)
+		return size, nil
+	}
 	// The other levels first, also for a whole charge, so that one refusing
 	// does so before the others take the bytes and have to give them back.
 	size, err := v.readyOthers(ctx, t, size, c != cutAll, rc.bound)
@@ -729,8 +740,8 @@ func (v *levels) reserve(size, now int64, rc *receipt, waits *waitSet, f *waitTi
 // levelWait is the wait one level of a hierarchical charge imposes: when it
 // ends, and the generation charged, whose Disable ends it early.
 type levelWait struct {
-	gen *generation
 	end int64 // nowNs at which the level allows the bytes
+	gen *generation
 }
 
 // waitSet holds the waits of the Rate levels of a charge that must wait at
