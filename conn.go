@@ -1070,7 +1070,7 @@ func (s *rateConn) ReadFrom(r io.Reader) (int64, error) {
 	}
 	rf := copyEndpoint(s.w, src)
 	if rf == nil {
-		return io.Copy(writerOnly{s}, r)
+		return copyPooled(writerOnly{s}, r)
 	}
 	var g writeGrant
 	defer g.unlock(d)
@@ -1141,7 +1141,7 @@ func (s *rateConn) WriteTo(w io.Writer) (int64, error) {
 	}
 	rf := copyEndpoint(w, s.r)
 	if rf == nil {
-		return io.Copy(w, readerOnly{s})
+		return copyPooled(w, readerOnly{s})
 	}
 	chunk := &io.LimitedReader{R: s.r}
 	var n int64
@@ -1196,17 +1196,22 @@ func copyEndpoint(w io.Writer, r io.Reader) io.ReaderFrom {
 	default:
 		return nil
 	}
-	if !zeroCopySink(w) {
+	sink := zeroCopySink(w)
+	if sink == nil {
+		return nil
+	}
+	if f, ok := sink.(*os.File); ok && !fileZeroCopy(f, r) {
 		return nil
 	}
 	rf, _ := w.(io.ReaderFrom)
 	return rf
 }
 
-// zeroCopySink reports whether w may copy without passing the bytes through
-// user space: it has a file descriptor, or it is a stream writer of this
-// package whose ReadFrom passes chunks on to such a writer.
-func zeroCopySink(w io.Writer) bool {
+// zeroCopySink returns the descriptor writer that w ends in, if w may copy
+// without passing the bytes through user space: w has a file descriptor, or
+// it is a stream writer of this package whose ReadFrom passes chunks on to
+// such a writer. It returns nil otherwise.
+func zeroCopySink(w io.Writer) io.Writer {
 	var s *rateConn
 	switch t := w.(type) {
 	case *Conn:
@@ -1214,14 +1219,60 @@ func zeroCopySink(w io.Writer) bool {
 	case *Stream:
 		s = &t.rateConn
 	case *net.TCPConn, *net.UnixConn, *os.File:
+		return w
+	default:
+		return nil
+	}
+	if _, ok := s.w.(io.ReaderFrom); !ok || s.datagram {
+		return nil
+	}
+	return zeroCopySink(s.w)
+}
+
+// fileZeroCopy reports whether the kernel can copy src into the file dst.
+// Otherwise (*os.File).ReadFrom falls back to io.Copy, which allocates a
+// 32 KiB buffer per chunk; copyPooled does the same copy without that.
+//
+// Assumptions, from the os package's zero_copy_*.go as of Go 1.26: a socket
+// source reaches here only where spliceSockets holds, and splice(2) takes
+// it into any file. A file source is copied in the kernel only by
+// copy_file_range(2) (Linux, FreeBSD) or sendfile(3EXT) (Solaris), between
+// regular files. Should a destination still fall back, the copy stays
+// correct and only allocates as before.
+func fileZeroCopy(dst *os.File, src io.Reader) bool {
+	sf, ok := src.(*os.File)
+	if !ok {
 		return true
+	}
+	switch runtime.GOOS {
+	case "linux", "android", "freebsd", "solaris", "illumos":
 	default:
 		return false
 	}
-	if _, ok := s.w.(io.ReaderFrom); !ok || s.datagram {
-		return false
+	return regularFile(dst) && regularFile(sf)
+}
+
+func regularFile(f *os.File) bool {
+	fi, err := f.Stat()
+	return err == nil && fi.Mode().IsRegular()
+}
+
+// copyBufferSize is io.Copy's buffer size.
+const copyBufferSize = 32 << 10
+
+var copyBuffers = sync.Pool{New: func() any { b := make([]byte, copyBufferSize); return &b }}
+
+// copyPooled is io.Copy with a pooled buffer for the case in which neither
+// side has a zero-copy path of its own.
+func copyPooled(w io.Writer, r io.Reader) (int64, error) {
+	if f, ok := r.(*os.File); ok {
+		// Its WriteTo reaches the kernel only for socket destinations, and
+		// w is not one here, so hide it rather than let it allocate.
+		r = readerOnly{f}
 	}
-	return zeroCopySink(s.w)
+	bp, _ := copyBuffers.Get().(*[]byte)
+	defer copyBuffers.Put(bp)
+	return io.CopyBuffer(w, r, *bp)
 }
 
 // CloseRead shuts down the reading side of the wrapped connection, as

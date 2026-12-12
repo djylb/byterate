@@ -146,3 +146,52 @@ func TestBudgetStepLoweredBeforeCharge(t *testing.T) {
 		t.Fatalf("wrote %d (%v), used %d, steps %v; want 400, nil, 400, [100]", n, err, b.Used(), steps)
 	}
 }
+
+// Leased writes of many connections confirm their bytes on striped sums:
+// OnStep still sees each step once, and the Stop holds exactly.
+func TestBudgetLeasedParallelStepsExact(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const half, stop = 500_009, 1_000_003
+		b := NewBudget(Step{After: half}, Step{After: stop, Stop: true})
+		var notices [2]atomic.Int64
+		var bad atomic.Int64
+		b.OnStep(func(s int, u int64) {
+			if s < 0 || s > 1 || u < b.Steps()[s].After {
+				bad.Add(1)
+				return
+			}
+			notices[s].Add(1)
+		})
+		g := NewGroup(nil)
+		g.SetLimiters(nil, b)
+		var written atomic.Int64
+		var wg sync.WaitGroup
+		for i := range 16 {
+			wg.Go(func() {
+				c, err := g.Open(&nopNetConn{})
+				if err != nil {
+					bad.Add(1)
+					return
+				}
+				defer func() { _ = c.Close() }()
+				buf := make([]byte, 512+i*31)
+				for {
+					n, err := c.Write(buf)
+					written.Add(int64(n))
+					if err != nil {
+						if !errors.Is(err, ErrBudgetExhausted) {
+							bad.Add(1)
+						}
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if bad.Load() != 0 || written.Load() != stop || b.Used() != stop ||
+			notices[0].Load() != 1 || notices[1].Load() != 1 {
+			t.Fatalf("bad %d, wrote %d, used %d, notices %d/%d; want 0, %d, %d, 1/1",
+				bad.Load(), written.Load(), b.Used(), notices[0].Load(), notices[1].Load(), stop, stop)
+		}
+	})
+}

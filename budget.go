@@ -666,18 +666,13 @@ func (b *Budget) Refund(n int64) {
 	b.per().used.refundBefore(n, 0)
 }
 
-func (p *budgetPeriod) confirm(delta int64) {
-	for {
-		s := p.used.read()
-		next := p.used.copyOf(s)
-		next.confirmed = max(0, addSat(s.confirmed, delta))
-		ok := p.used.publish(s, next)
-		s.release()
-		if ok {
-			return
-		}
-	}
-}
+// confirm adds delta to the bytes of p that OnStep counts. Every metered
+// write and read confirms its bytes, so the sum is striped rather than kept
+// in the ledger: confirming must not serialize the connections of a shared
+// Budget. It only feeds OnStep; admission and the Stop bound read the
+// ledger's balance, so a confirm racing a report delays a notice to the next
+// report at most and never lets a byte past a Stop.
+func (p *budgetPeriod) confirm(delta int64) { p.used.confirmed.add(0, delta) }
 
 // add adds n bytes to p's usage, saturating.
 func (p *budgetPeriod) add(n int64) {
@@ -741,9 +736,7 @@ func (b *Budget) reportTo(ns *stepNotices) {
 	for {
 		seen := p.reached.Load()
 		i, _ := set.at(seen)
-		s := p.used.read()
-		used := s.confirmed
-		s.release()
+		used := p.used.confirmedBytes()
 		j, _ := set.at(used)
 		if j <= i {
 			return
@@ -889,7 +882,6 @@ type ledgerState struct {
 	next       *ledgerState
 	refs       atomic.Int64
 	balance    int64
-	confirmed  int64
 	refundable int64 // ordinary Limiter charges, separate from outstanding leases and grants
 	serial     uint64
 	runs       []historySegment
@@ -898,10 +890,20 @@ type ledgerState struct {
 type periodUsage struct {
 	current atomic.Pointer[ledgerState]
 	slots   atomic.Pointer[ledgerState]
+	// confirmed is the usage OnStep reports: charges, settled leases and
+	// passed wrapper bytes, without the wrappers' unused credit. Sum 0
+	// only; it is outside the ledger so that hot-path confirms do not
+	// contend on its CAS (see budgetPeriod.confirm).
+	confirmed stripes
 }
 
+// confirmedBytes returns the confirmed usage. Concurrent undos may take the
+// striped sum below zero for a moment; it reads as zero then.
+func (u *periodUsage) confirmedBytes() int64 { return max(0, u.confirmed.sum(0)) }
+
 func (u *periodUsage) init(n int64) {
-	s := &ledgerState{balance: n, confirmed: n, refundable: n}
+	u.confirmed.add(0, n)
+	s := &ledgerState{balance: n, refundable: n}
 	s.refs.Store(1)
 	u.slots.Store(s)
 	u.current.Store(s)
@@ -951,7 +953,7 @@ func (u *periodUsage) borrow() *ledgerState {
 }
 func (u *periodUsage) copyOf(old *ledgerState) *ledgerState {
 	s := u.borrow()
-	s.balance, s.serial, s.confirmed, s.refundable = old.balance, old.serial, old.confirmed, old.refundable
+	s.balance, s.serial, s.refundable = old.balance, old.serial, old.refundable
 	s.runs = append(s.runs, old.runs...)
 	for i := range s.runs {
 		start := len(s.entries)
@@ -1006,7 +1008,6 @@ func (u *periodUsage) admit(old, n int64, child, confirmed bool) (uint64, bool) 
 	if !confirmed {
 		return 0, u.publish(s, next)
 	}
-	next.confirmed = addSat(next.confirmed, n-old)
 	next.refundable = addSat(next.refundable, n-old)
 	var id uint64
 	if child || len(next.runs) > 0 {
@@ -1017,7 +1018,11 @@ func (u *periodUsage) admit(old, n int64, child, confirmed bool) (uint64, bool) 
 			id = next.merge(len(next.runs) - 1)
 		}
 	}
-	return id, u.publish(s, next)
+	ok := u.publish(s, next)
+	if ok {
+		u.confirmed.add(0, n-old)
+	}
+	return id, ok
 }
 
 func (s *ledgerState) find(id uint64) int {
@@ -1113,12 +1118,14 @@ func (u *periodUsage) undo(id uint64, n int64, confirmed bool) {
 		}
 		next.balance -= back
 		if confirmed {
-			next.confirmed = max(next.confirmed-back, 0)
 			next.refundable -= back
 		}
 		ok := u.publish(s, next)
 		s.release()
 		if ok {
+			if confirmed {
+				u.confirmed.add(0, -back)
+			}
 			if redirect > 0 {
 				u.refundBefore(redirect, id)
 			}
@@ -1139,7 +1146,6 @@ func (u *periodUsage) refundBefore(n int64, before uint64) {
 		back := min(n, available)
 		next.refundable -= back
 		next.balance -= back
-		next.confirmed -= back
 		left := back
 		for i := len(next.runs) - 1; i >= 0 && left > 0; i-- {
 			r := &next.runs[i]
@@ -1159,6 +1165,7 @@ func (u *periodUsage) refundBefore(n int64, before uint64) {
 			s.release()
 			continue
 		}
+		u.confirmed.add(0, -back)
 		left = back
 		for i := len(s.runs) - 1; i >= 0 && left > 0; i-- {
 			r := &s.runs[i]
