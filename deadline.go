@@ -24,13 +24,13 @@ const (
 // context.Context requires.
 type waitGen struct {
 	done  atomic.Value             // chan struct{}, set by Done or end
-	notes atomic.Pointer[genNotes] // made by the first parked NotifyReadable
+	notes atomic.Pointer[genNotes] // made by the first pending NotifyReadable
 	state atomic.Uint32
 }
 
-// genNotes are the NotifyReadable calls of a wrapper parked on a paused
-// Budget, which the end of the generation advances, for TryRead to return
-// the error of Close or the deadline.
+// genNotes are the NotifyReadable calls parked on a paused Budget or handed
+// to the source. Ending the generation advances them so TryRead returns the
+// error of Close or the deadline, also when the source cannot be closed.
 type genNotes struct {
 	mu    sync.Mutex
 	list  []*pendingNotify

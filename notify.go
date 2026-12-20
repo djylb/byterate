@@ -169,14 +169,14 @@ func (s *rateConn) notifyReadable(u readNotifier, f func()) (stop func() bool) {
 			f()
 			return func() bool { return false }
 		}
-		return u.NotifyReadable(f)
+		return d.notifySource(u, f)
 	}
 	if err := d.checkReadLease(); err != nil {
 		f() // readable: TryRead returns the error
 		return func() bool { return false }
 	}
 	if s.drop || d.load()&dirLimited == 0 {
-		return u.NotifyReadable(f)
+		return d.notifySource(u, f)
 	}
 	_, gate, err := d.probe(1, false)
 	if !errors.Is(err, ErrWouldBlock) {
@@ -184,7 +184,7 @@ func (s *rateConn) notifyReadable(u readNotifier, f func()) (stop func() bool) {
 			f() // readable: TryRead returns the error
 			return func() bool { return false }
 		}
-		return u.NotifyReadable(f)
+		return d.notifySource(u, f)
 	}
 	n := &pendingNotify{f: f, d: d, u: u}
 	if gate != nil {
@@ -196,16 +196,25 @@ func (s *rateConn) notifyReadable(u readNotifier, f func()) (stop func() bool) {
 	return n.stop
 }
 
-// pendingNotify is a NotifyReadable waiting for the read limit before it
-// passes the call on: parked on a paused Budget, or in a goroutine that
-// waits out a debt.
+// notifySource binds a source's readiness registration to the wrapper's
+// lifetime too. A Reader need not implement Close, so the source alone cannot
+// wake a registration when the wrapper stops reading.
+func (d *direction) notifySource(u readNotifier, f func()) func() bool {
+	n := &pendingNotify{f: f, d: d, u: u, state: notifyPassing}
+	n.pass(nil)
+	return n.stop
+}
+
+// pendingNotify is a NotifyReadable waiting for the read limit or source:
+// parked on a paused Budget, in a goroutine that waits out debt, or registered
+// on the read generation while the source owns its readiness callback.
 type pendingNotify struct {
 	f      func()
 	d      *direction
 	u      readNotifier
 	cancel context.CancelFunc
-	inner  func() bool   // u's stop, set before passed is closed
-	passed chan struct{} // closed once the call is passed on to u, made by the state that passes it
+	inner  func() bool   // u's stop, under mu; set before passed is closed
+	passed chan struct{} // closed after handing off to u; nil for a synchronous registration
 	// Under mu: where the call is parked, the gate and its list and the
 	// wait generation, nil for none.
 	gate  *pauseGate
@@ -224,21 +233,36 @@ const (
 	notifyWaiting uint8 = iota // parked, or about to look at the limit
 	notifyDebt                 // a goroutine waits out the debt
 	notifyPassing              // the call is being passed on, or f called
-	notifyStopped              // stopped before it was passed on
+	notifyStopped              // stopped before the callback ran
 )
 
 // call calls f once.
 func (n *pendingNotify) call() {
 	if !n.called.Swap(true) {
+		n.mu.Lock()
+		n.unparkGen()
+		n.mu.Unlock()
 		n.f()
 	}
 }
 
 // advance looks at the read limit again: it parks n on the gate of a
 // Budget that still pauses the read, starts a goroutine for a Rate's debt,
-// and otherwise passes the call on. It does nothing unless n is waiting.
+// and otherwise passes the call on. Once passed on, only the end of the
+// read generation advances it, to report the wrapper's close or deadline.
 func (n *pendingNotify) advance() {
 	for {
+		n.mu.Lock()
+		if n.state != notifyWaiting {
+			ended := n.state == notifyPassing && n.gen != nil && n.gen.ended()
+			n.mu.Unlock()
+			if ended {
+				defer n.stopSource()
+				n.call()
+			}
+			return
+		}
+		n.mu.Unlock()
 		st := n.d.sw.state()
 		_, gate, err := n.d.probe(1, false)
 		n.mu.Lock()
@@ -330,14 +354,48 @@ func (n *pendingNotify) wait(ctx context.Context) {
 // returns. n's state must be notifyPassing.
 func (n *pendingNotify) pass(err error) {
 	if err != nil {
-		close(n.passed)
+		if n.passed != nil {
+			close(n.passed)
+		}
 		n.call() // readable: TryRead returns the error
+		return
+	}
+	n.mu.Lock()
+	g := n.d.cancel.current()
+	parked := g.park(n)
+	if parked {
+		n.gen = g
+	}
+	n.mu.Unlock()
+	if !parked || n.called.Load() {
+		if n.passed != nil {
+			close(n.passed)
+		}
+		n.call()
 		return
 	}
 	// f may run before NotifyReadable returns and call stop, which then
 	// finds it called and does not wait for passed.
-	n.inner = n.u.NotifyReadable(n.call)
-	close(n.passed)
+	inner := n.u.NotifyReadable(n.call)
+	n.mu.Lock()
+	n.inner = inner
+	called := n.called.Load()
+	n.mu.Unlock()
+	if n.passed != nil {
+		close(n.passed)
+	}
+	if called {
+		n.stopSource() // Close or a synchronous callback won the registration race.
+	}
+}
+
+// stopSource takes the underlying stop function once, outside n's lock.
+func (n *pendingNotify) stopSource() bool {
+	n.mu.Lock()
+	inner := n.inner
+	n.inner = nil
+	n.mu.Unlock()
+	return inner != nil && inner()
 }
 
 // stop stops the call as the stop of NotifyReadable does. A goroutine
@@ -359,8 +417,17 @@ func (n *pendingNotify) stop() bool {
 	if stopped || n.called.Load() {
 		return false
 	}
-	<-passed // NotifyReadable does not block
-	return n.inner != nil && n.inner()
+	if passed != nil {
+		<-passed // NotifyReadable does not block
+	}
+	if !n.stopSource() || n.called.Swap(true) {
+		return false
+	}
+	n.mu.Lock()
+	n.state = notifyStopped
+	n.unparkGen()
+	n.mu.Unlock()
+	return true
 }
 
 // kickNotes advances the NotifyReadable calls parked on d's wait
