@@ -257,8 +257,7 @@ func (n *pendingNotify) advance() {
 			ended := n.state == notifyPassing && n.gen != nil && n.gen.ended()
 			n.mu.Unlock()
 			if ended {
-				defer n.stopSource()
-				n.call()
+				n.callAndStopSource()
 			}
 			return
 		}
@@ -293,6 +292,13 @@ func (n *pendingNotify) advance() {
 		n.pass(err)
 		return
 	}
+}
+
+// callAndStopSource calls f once and then stops the source's registration,
+// also if f panics.
+func (n *pendingNotify) callAndStopSource() {
+	defer n.stopSource()
+	n.call()
 }
 
 // parkLocked parks n on gate and on the read's wait generation, and
