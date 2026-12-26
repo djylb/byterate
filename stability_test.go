@@ -255,7 +255,7 @@ func TestDeadlineSettersOfOtherDirectionDoNotWait(t *testing.T) {
 }
 
 // A plain Wait has nothing but Disable to watch, so a short wait keeps sleeping
-// without a timer, as documented in the README. It allocates no more than
+// without a timer, as waitTimer.sleep says. It allocates no more than
 // time.Sleep does, which is nothing on most platforms but not on js/wasm.
 func TestShortWaitAllocatesNothing(t *testing.T) {
 	if runtime.GOOS == "js" {

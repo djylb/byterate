@@ -248,7 +248,8 @@ func (r *Rate) refund(g *generation, size int64, debt bool) {
 // Wait charges n bytes and blocks until the limit allows them, or until
 // ctx is done, when it returns ctx.Err() and keeps the charge; refund bytes
 // that were not transferred with Refund. It returns at once if r is nil,
-// disabled or unlimited; Disable and Reset wake a blocked Wait early.
+// disabled or unlimited; Disable and Reset wake a blocked Wait early. A wait
+// of up to 200 µs is not slept: it stays as debt that the next charge waits for.
 func (r *Rate) Wait(ctx context.Context, n int64) error {
 	// A whole charge, as grant makes it, without its cuts and receipt.
 	wait, g := r.reserveAt(n, nowNs())
